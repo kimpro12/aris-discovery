@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from .execution import BudgetExceeded
 from .monitor import cleanup_disk, diagnose_job_failure
+from .providers import ProviderError
 
 
 class EngineeringBlocked(RuntimeError):
@@ -564,9 +565,9 @@ class _Preparation:
         reference_label, reference, reference_source = self._references()
         try:
             label, bundle, source, verdict = self._choose_implementation(reference_label, reference, reference_source)
-        except (BudgetExceeded, EngineeringBlocked) as exc:
+        except (BudgetExceeded, EngineeringBlocked, ProviderError) as exc:
             label, bundle, source = reference_label, reference, reference_source
-            verdict = {"outcome": "SKIPPED" if isinstance(exc, BudgetExceeded) else "REJECTED", "reason": str(exc)}
+            verdict = {"outcome": "SKIPPED" if isinstance(exc, (BudgetExceeded, ProviderError)) else "REJECTED", "reason": str(exc)}
         self._verify_source(source, bundle)
         _write(self.folder / "benchmarks" / "decision.json", verdict)
         _write(
