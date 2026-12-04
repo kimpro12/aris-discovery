@@ -13,6 +13,18 @@ description: "Get a deep critical review of research from a fresh Codex agent or
 
 Get a multi-round critical review of research work from an external LLM with maximum reasoning depth.
 
+## Discovery campaigns
+
+When reviewing a `research` CLI campaign, route by the campaign role
+configuration and use the fork's `SCIENTIFIC_SUPERVISOR_PROTOCOL.md`. Use
+the cheapest experiment that could change the conclusion, with one
+representative setting and seed for exploration when appropriate. Request
+replication for decision-relevant variance, and focus confirmation on central
+claims. Review raw evidence and preserve negative and inconclusive results.
+The executable Neon engineering gate owns code-audit decisions.
+
+The review procedure below applies to the upstream ARIS workflow.
+
 ## Constants
 
 - REVIEWER_MODEL = `gpt-6-astra` — Model used via a secondary Codex agent, reasoning effort `ultra` (deep-audit tier). Must be an OpenAI model (e.g., `gpt-6-astra`, `gpt-6.1-sol`)

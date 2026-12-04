@@ -1,0 +1,52 @@
+project:
+  name: autonomous-scientific-discovery
+  target_venues: [ICML, ICLR, NeurIPS]
+input:
+  paper_notes_dir: paper_notes
+  chunk_chars: 16000
+  synthesis_fan_in: 5
+  parallel_workers: 3
+models:
+  researcher: {provider: antigravity, model: gemini-4-neon-high}
+  executor: {provider: antigravity, model: gemini-4-neon-high}
+  code_auditor: {provider: antigravity, model: gemini-4-neon-high}
+  scientific_supervisor: {provider: manual, model: gpt-6.2-sol}
+hypotheses:
+  initial_candidates: 24
+  pilot_candidates: 6
+  primary_research_directions: 1
+  progressive_novelty_verification: true
+  external_arxiv_search: false
+  max_arxiv_queries: 3
+scientific_policy:
+  preferred_experiment_groups_per_round: 3
+  allow_confirmation_backlog: false
+code_audit:
+  auditor_count: adaptive
+  max_audit_cycles: 10
+performance:
+  enabled: true
+  check_timeout_seconds: 30
+  benchmark_timeout_seconds: 90
+  equivalence_abs_tolerance: 0.000001
+  equivalence_rel_tolerance: 0.00001
+  min_speedup: 1.05
+research_loop:
+  max_rounds: 6
+  max_active_branches: 2
+  stagnation_patience: 2
+  human_checkpoint: after_each_round
+  allow_branching: true
+  allow_pivot: true
+execution:
+  backend: local
+  gpu_ids: [0]
+  max_parallel_jobs: 1
+  max_total_gpu_hours: 48
+  max_total_pilot_gpu_hours: 8
+  max_hypothesis_gpu_hours: 24
+  max_round_gpu_hours: 8
+  default_timeout_seconds: 900
+  max_job_timeout_seconds: 14400
+output:
+  directory: research_output

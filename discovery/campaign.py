@@ -1,0 +1,382 @@
+"""Durable stage transitions from paper notes through adaptive experiments."""
+
+import fcntl
+import json
+import subprocess
+import sys
+from datetime import datetime, timezone
+from importlib.resources import files
+from pathlib import Path
+
+from .engineering import EngineeringBlocked, detect_hardware, prepare
+from .execution import BudgetExceeded, ExecutionError, Runner
+from .knowledge import notes_snapshot, retrieve, synthesize
+from .providers import Provider
+from .science import (TERMINAL_DECISIONS, pilot_decision, shortlist, validate_experiment,
+                      validate_hypotheses, validate_screen, validate_supervision)
+from .state import digest, ownership, read, write
+
+
+class CampaignPaused(RuntimeError):
+    """A durable human checkpoint was reached."""
+
+
+class Campaign:
+    def __init__(self, config, config_path, root):
+        self.config = config
+        self.config_path = Path(config_path).resolve()
+        self.root = Path(root).resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.root / "campaign.json"
+        self.control_path = self.root / "control.json"
+        self.provider = Provider(config, self.root)
+        self.runner = Runner(self.root / "execution", config["execution"])
+
+    def state(self):
+        return read(self.state_path, {
+            "campaign_version": 1, "project": self.config["project"],
+            "phase": "knowledge", "mock": self.config["models"]["researcher"]["provider"] == "mock",
+            "knowledge": {}, "hypotheses": [], "screening": [], "pilot_results": [],
+            "rounds": [], "branches": [], "claims": [], "backlog": [], "stop_reason": None,
+        })
+
+    def save(self, state):
+        write(self.state_path, state)
+
+    def controls(self, **updates):
+        if not updates:
+            return read(self.control_path, {})
+        with (self.root / "control.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            current = read(self.control_path, {})
+            current.update(updates)
+            write(self.control_path, current)
+            return current
+
+    def check_control(self):
+        control = self.controls()
+        if control.get("paused") or control.get("stopped"):
+            raise CampaignPaused("Campaign paused" if not control.get("stopped") else "Campaign stopped")
+
+    def _pinned(self, state):
+        # Operational limits and checkpoint mode can be adjusted to resume a run.
+        config = self.config
+        pinned = {key: val for key, val in config.items() if key not in {"execution", "research_loop", "output"}}
+        pinned["backend"] = config["execution"]["backend"]
+        pinned["gpu_ids"] = config["execution"]["gpu_ids"]
+        pinned["timeouts"] = {key: config["execution"][key] for key in
+                              ("default_timeout_seconds", "max_job_timeout_seconds")}
+        fingerprint = digest(pinned)
+        if state.get("config_fingerprint", fingerprint) != fingerprint:
+            raise ValueError("Campaign inputs or methodology changed. Use a new --state-dir.")
+        state["config_fingerprint"] = fingerprint
+        state.setdefault("configuration_history", [])
+        if not state["configuration_history"] or state["configuration_history"][-1] != config:
+            state["configuration_history"].append(config)
+
+    def _ask(self, role, task, payload, *, stable_key=None):
+        self.check_control()
+        if stable_key is None:
+            return self.provider.ask(role, task, payload)
+        folder = self.root / "decisions"
+        request_path = folder / f"{stable_key}.context.json"
+        snapshot = read(request_path)
+        if snapshot is None:
+            snapshot = payload
+            write(request_path, snapshot)
+        return self.provider.ask(role, task, snapshot)
+
+    def _knowledge(self, state):
+        settings = self.config["input"]
+        registry = state.get("input_registry")
+        if registry:
+            notes = []
+            for row in registry:
+                snapshot = self.root / row["snapshot"]
+                raw = snapshot.read_bytes()
+                if digest(raw) != row["sha256"]:
+                    raise ValueError("An input snapshot was modified")
+                notes.append(dict(row, text=raw.decode("utf-8")))
+        else:
+            notes = notes_snapshot(self.config_path.parent / settings["paper_notes_dir"], self.root)
+            state["input_registry"] = [{key: value for key, value in note.items() if key != "text"} for note in notes]
+            self.save(state)
+        state["knowledge"] = synthesize(notes, settings, self.provider, self.root, self.check_control)
+        state["phase"] = "hypotheses"
+        self.save(state)
+
+    def _hypotheses(self, state):
+        settings = self.config["hypotheses"]
+        graph = state["knowledge"]["graph"]
+        if not state["hypotheses"]:
+            answer = self._ask("researcher", "hypotheses", {
+                "count": settings["initial_candidates"], "knowledge": graph,
+                "policy": "Generate diverse falsifiable questions about scientific phenomena. Supply "
+                          "a full pilot experiment spec for each. Start with one representative seed "
+                          "where suitable. Set numeric success/kill criteria as {metric,operator,threshold}.",
+            })
+            hypotheses = validate_hypotheses(answer, settings["initial_candidates"])
+            for hypothesis in hypotheses:
+                pilot = dict(hypothesis["pilot"])
+                pilot.setdefault("hypothesis_id", hypothesis["id"])
+                hypothesis["pilot"] = validate_experiment(pilot, {hypothesis["id"]})
+            state["hypotheses"] = hypotheses
+            self.save(state)
+        hypotheses = state["hypotheses"]
+        if "shortlist" not in state:
+            answer = self._ask("scientific_supervisor", "screen", {
+                "hypotheses": hypotheses, "pilot_count": settings["pilot_candidates"],
+                "knowledge": graph, "policy": self._protocol(),
+                "retrieval": {h["id"]: retrieve(state["knowledge"], h["question"], 3) for h in hypotheses},
+                "resources": self.runner.status(),
+            }, stable_key="screen")
+            screen = validate_screen(answer, hypotheses, settings["pilot_candidates"])
+            state["shortlist"] = screen["selected"]
+            state["screening"] = [dict(item, status="REJECTED") for item in screen["rejected"]]
+            state["screening"].extend({"id": key, "status": "SELECTED"} for key in screen["selected"])
+            state["initial_novelty"] = screen["novelty"]
+            self.save(state)
+        if settings["progressive_novelty_verification"] and state["shortlist"]:
+            self._novelty(state, state["shortlist"], "shortlist")
+        state["phase"] = "pilot"
+        self.save(state)
+
+    def _novelty(self, state, ids, stage):
+        if stage in state.get("novelty", {}):
+            return
+        items = [h for h in state["hypotheses"] if h["id"] in ids]
+        settings = self.config["hypotheses"]
+        searches = []
+        if settings["external_arxiv_search"] and not state["mock"]:
+            cache = self.root / f"arxiv-{stage}.json"
+            searches = read(cache)
+            if searches is None:
+                searches = [self._arxiv(item) for item in items[:settings["max_arxiv_queries"]]]
+                write(cache, searches)
+        answer = self._ask("researcher", "novelty", {
+            "stage": stage, "hypotheses": items, "queries": searches,
+            "prior_novelty": state.get("novelty", {}),
+            "paper_registry": state["knowledge"]["registry"],
+            "retrieval": {h["id"]: retrieve(state["knowledge"], h["question"]) for h in items},
+            "policy": "Use provisional judgments. Query receipts are abstract-level evidence. "
+                      "State source coverage and unknowns. Assessments must be returned as "
+                      "{hypothesis_id, verdict, reason, queries, sources}.",
+        })
+        assessments = answer.get("assessments")
+        if not isinstance(assessments, list) or len(assessments) != len(ids) or {
+            a["hypothesis_id"] for a in assessments
+        } != set(ids):
+            raise ValueError("Novelty assessment must cover every selected hypothesis once")
+        state.setdefault("novelty", {})[stage] = {"assessments": assessments, "queries": searches}
+        for row in state["screening"]:
+            for item in assessments:
+                if row["id"] == item["hypothesis_id"]:
+                    row.setdefault("novelty", {})[stage] = item
+        self.save(state)
+
+    def _arxiv(self, item):
+        self.check_control()
+        helper = Path(__file__).resolve().parent.parent / "tools/arxiv_fetch.py"
+        words = item["question"].split()
+        included = [word.strip(".,:()?\"'") for word in words if len(word) > 4]
+        terms = [word for word in included if word.replace("-", "").isalnum()][:8]
+        query = " AND ".join(f"all:{word}" for word in terms) or "cs.LG"
+        receipt = {"id": item["id"], "query": query, "source": "arXiv",
+                   "date": datetime.now(timezone.utc).date().isoformat(), "access": "abstract"}
+        try:
+            result = subprocess.run([sys.executable, str(helper), "search", query, "--max", "5"],
+                                    capture_output=True, text=True, timeout=35, check=True)
+            receipt.update(status="retrieved", records=json.loads(result.stdout))
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            receipt.update(status="unavailable", error=str(error))
+        return receipt
+
+    @staticmethod
+    def _protocol():
+        return files("discovery").joinpath("SCIENTIFIC_SUPERVISOR_PROTOCOL.md").read_text()
+
+    def _experiment(self, experiment, number, phase, index):
+        self.check_control()
+        limits = self.config["execution"]
+        spec = experiment["minimum_viable_configuration"]
+        timeout = spec.get("timeout_seconds", limits["default_timeout_seconds"])
+        gpus = limits["gpu_ids"] if spec.get("use_gpu", bool(limits["gpu_ids"])) else []
+        job = {
+            "id": f"{phase}-{number:03d}-{index:03d}",
+            "hypothesis_id": experiment["hypothesis_id"], "round": number, "phase": phase,
+            "timeout_seconds": timeout, "gpu_ids": gpus, "spec": experiment,
+        }
+        if spec.get("heartbeat_seconds") is not None:
+            job["heartbeat_seconds"] = spec["heartbeat_seconds"]
+        if spec.get("resume_from") is not None:
+            job["resume_from"] = spec["resume_from"]
+        rigor = "exploration" if phase == "pilot" else spec.get("rigor", experiment.get("rigor", "investigation"))
+        result = {**job, "rigor": rigor}
+
+        if type(timeout) not in (int, float) or not 0 < timeout <= limits["max_job_timeout_seconds"]:
+            return dict(result, status="deferred", message="Timeout falls outside the configured job limits")
+        if rigor not in {"exploration", "investigation", "confirmation"}:
+            return dict(result, status="blocked", message="Invalid experimental rigor level")
+        reservation = len(gpus) * timeout / 3600
+        usage = self.runner.status()
+        existing = any(row["id"] == job["id"] for row in usage["jobs"])
+        available = usage["remaining_gpu_hours"]
+        if not existing and max(reservation, experiment["estimated_gpu_hours"]) > available:
+            return dict(result, status="budget_blocked", message="Insufficient total GPU-hour budget")
+        try:
+            source = prepare(self.root, job, self.provider, self.runner, self.config,
+                             before_step=self.check_control)
+            self.check_control()
+            outcome = self.runner.run(job, source)
+            gate = read(self.root / "engineering" / job["id"] / "gate.json", {})
+            return result | outcome | {"engineering_gate": gate}
+        except EngineeringBlocked as error:
+            return dict(result, status="blocked", message=str(error))
+        except BudgetExceeded as error:
+            return dict(result, status="budget_blocked", message=str(error))
+        except ExecutionError as error:
+            return dict(result, status="blocked", message=str(error))
+
+    def _pilots(self, state):
+        by_id = {h["id"]: h for h in state["hypotheses"]}
+        for index, key in enumerate(state["shortlist"], 1):
+            if len(state["pilot_results"]) >= index:
+                continue
+            hypothesis = by_id[key]
+            result = self._experiment(hypothesis["pilot"], 0, "pilot", index)
+            result["decision"] = pilot_decision(hypothesis, result)
+            state["pilot_results"].append(result)
+            self.save(state)
+        promoted = [job["hypothesis_id"] for job in state["pilot_results"] if job["decision"] == "PROMOTE"]
+        max_primary = min(self.config["hypotheses"]["primary_research_directions"],
+                          self.config["research_loop"]["max_active_branches"])
+        state["branches"] = [
+            {"hypothesis_id": key, "status": "active", "round": 0, "reason": "Pilot met promotion criteria"}
+            for key in promoted[:max_primary]
+        ]
+        if promoted and self.config["hypotheses"]["progressive_novelty_verification"]:
+            self._novelty(state, promoted[:max_primary], "selected")
+        state["phase"] = "research"
+        self.save(state)
+
+    def _finish(self, state, phase, reason):
+        state.update(phase=phase, stop_reason=reason)
+        self.save(state)
+
+    def _execute_round(self, state, current, settings):
+        recorded = {job["id"] for job in current["results"]}
+        for idx, experiment in enumerate(current["experiments"], 1):
+            if f"research-{current['number']:03d}-{idx:03d}" in recorded:
+                continue
+            current["results"].append(self._experiment(experiment, current["number"], "research", idx))
+            self.save(state)
+        current["results"].sort(key=lambda job: job["id"])
+        current["executed"] = True
+        self.save(state)
+        if settings["human_checkpoint"] == "after_each_round":
+            if self.controls().get("approved_round", 0) < current["number"]:
+                raise CampaignPaused(f"Round {current['number']} awaits research approve")
+
+    def _supervise(self, state, number):
+        evidence = state["pilot_results"] + [job for r in state["rounds"] for job in r["results"]]
+        resources = self.runner.status()
+        settings = self.config["research_loop"]
+        output = self._ask("scientific_supervisor", "supervise", {
+            "round": number, "rounds": state["rounds"], "hypotheses": state["hypotheses"],
+            "evidence": evidence, "branches": state["branches"], "claims": state["claims"],
+            "negative_results": [job for job in evidence if job.get("decision") == "KILL"],
+            "resources": resources, "hardware": detect_hardware(),
+            "cached_computations": [job["id"] for job in evidence if job["status"] == "succeeded"],
+            "novelty": state.get("novelty", {}), "optional_backlog": state["backlog"],
+            "protocol": self._protocol(), "research_policy": settings,
+            "final_assessment_due": number > settings["max_rounds"],
+        }, stable_key=f"supervisor-{number:03d}")
+        validate_supervision(output, state["hypotheses"], evidence)
+        if (output["decision"] == "KILL" and evidence and
+                not any(job["status"] == "succeeded" for job in evidence)):
+            output = dict(output, decision="BLOCKED", proposed_decision="KILL",
+                          decision_rationale="The campaign produced no interpretable experimental evidence.")
+        return output, resources
+
+    def _branch(self, state, decision, experiments, number, settings):
+        action = decision["decision"]
+        if action == "BRANCH" and not settings["allow_branching"]:
+            return []
+        if action == "PIVOT" and not settings["allow_pivot"]:
+            return []
+        active = {b["hypothesis_id"] for b in state["branches"] if b["status"] == "active"}
+        candidates = list(dict.fromkeys(e["hypothesis_id"] for e in experiments))
+        cap = settings["max_active_branches"]
+        if action == "PIVOT" and candidates:
+            for branch in state["branches"]:
+                if branch["status"] == "active" and branch["hypothesis_id"] not in candidates[:cap]:
+                    branch["status"] = "pivoted"
+            active.intersection_update(candidates[:cap])
+        for key in candidates:
+            if key not in active and len(active) < cap:
+                state["branches"].append({"hypothesis_id": key, "status": "active", "round": number,
+                                          "reason": decision["decision_rationale"]})
+                active.add(key)
+        return [e for e in experiments if e["hypothesis_id"] in active]
+
+    def _rounds(self, state):
+        settings = self.config["research_loop"]
+        while state["phase"] == "research":
+            self.check_control()
+            if state["rounds"]:
+                current = state["rounds"][-1]
+                self._execute_round(state, current, settings)
+                if current["results"] and all(job["status"] == "budget_blocked" for job in current["results"]):
+                    self._finish(state, "budget_exhausted", "The round could not reserve compute")
+                    return
+            number = len(state["rounds"]) + 1
+            decision, resources = self._supervise(state, number)
+            state["claims"] = decision.get("claims", state["claims"])
+            state["final_supervision"] = decision
+            if decision["decision"] in TERMINAL_DECISIONS:
+                state["backlog"].extend(decision["optional_experiments_backlog"])
+                phase = {"COMPLETE": "complete", "KILL": "killed", "BLOCKED": "blocked"}[decision["decision"]]
+                self._finish(state, phase, decision["decision_rationale"])
+                return
+            if number > settings["max_rounds"]:
+                self._finish(state, "round_limit", "Configured round limit reached")
+                return
+            if self.config["execution"]["gpu_ids"] and resources["remaining_gpu_hours"] <= 0:
+                self._finish(state, "budget_exhausted", "No GPU-hours remain")
+                return
+            stagnant = state.get("stagnation", 0) + 1 if decision.get("stagnating") is True else 0
+            state["stagnation"] = stagnant
+            if stagnant >= settings["stagnation_patience"]:
+                self._finish(state, "stagnated", "Repeated supervisor assessments report no progress")
+                return
+            experiments, backlog = shortlist(decision, self.config["scientific_policy"], resources["remaining_gpu_hours"])
+            selected = self._branch(state, decision, experiments, number, settings)
+            backlog.extend(dict(e, deferred_reason="Branch capacity or policy") for e in experiments if e not in selected)
+            state["backlog"].extend(backlog)
+            if not selected:
+                self._finish(state, "blocked", "No eligible experiment remains under the current branch, priority and compute limits")
+                return
+            state["rounds"].append({
+                "number": number, "decision": decision, "experiments": selected, "results": [], "executed": False,
+            })
+            self.save(state)
+
+    def run(self):
+        with ownership(self.root):
+            state = self.state()
+            self._pinned(state)
+            self.check_control()
+            self.runner.recover()
+            if state["phase"] in {"round_limit", "budget_exhausted"}:
+                if state["phase"] == "round_limit" and len(state["rounds"]) < self.config["research_loop"]["max_rounds"]:
+                    state.update(phase="research", stop_reason=None)
+                elif state["phase"] == "budget_exhausted" and self.runner.status()["remaining_gpu_hours"] > 0:
+                    state.update(phase="research", stop_reason=None)
+                    for record in state["rounds"][-1:]:
+                        record["results"] = [j for j in record["results"] if j["status"] != "budget_blocked"]
+            self.save(state)
+            for phase, stage in (("knowledge", self._knowledge), ("hypotheses", self._hypotheses),
+                                 ("pilot", self._pilots), ("research", self._rounds)):
+                if state["phase"] == phase:
+                    stage(state)
+            return state

@@ -1,0 +1,22 @@
+project:
+  name: CPU-only discovery demonstration
+input:
+  paper_notes_dir: paper_notes
+models:
+  researcher: {provider: mock, model: mock-neon}
+  executor: {provider: mock, model: mock-neon}
+  code_auditor: {provider: mock, model: mock-neon}
+  scientific_supervisor: {provider: mock, model: mock-supervisor}
+hypotheses:
+  initial_candidates: 6
+  pilot_candidates: 3
+code_audit:
+  auditor_count: 2
+performance:
+  benchmark_timeout_seconds: 15
+  check_timeout_seconds: 15
+research_loop:
+  human_checkpoint: never
+execution:
+  gpu_ids: []
+  default_timeout_seconds: 15

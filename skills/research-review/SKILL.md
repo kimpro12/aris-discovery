@@ -17,6 +17,18 @@ allowed-tools: Bash(*), Read, Grep, Glob, Write, Edit, mcp__codex__codex, mcp__c
 
 Get a multi-round critical review of research work from the selected external reviewer backend with maximum reasoning depth.
 
+## Discovery campaigns
+
+When reviewing a `research` CLI campaign, route by the campaign role
+configuration and use the fork's `SCIENTIFIC_SUPERVISOR_PROTOCOL.md`. Use
+the cheapest experiment that could change the conclusion, with one
+representative setting and seed for exploration when appropriate. Request
+replication for decision-relevant variance, and focus confirmation on central
+claims. Review raw evidence and preserve negative and inconclusive results.
+The executable Neon engineering gate owns code-audit decisions.
+
+The review procedure below applies to the upstream ARIS workflow.
+
 ## Constants
 
 - REVIEWER_MODEL = `gpt-6-astra` — Default model for the Codex backend, reasoning effort `ultra` (deep-audit tier). Must be an OpenAI model (e.g., `gpt-6-astra`, `gpt-6.1-sol`). Manual backend uses a model the user chooses — it must be a recognized model from a different family (OpenAI, Anthropic, Google, DeepSeek, Moonshot/Kimi, Qwen).

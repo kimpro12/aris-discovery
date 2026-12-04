@@ -47,3 +47,9 @@ patent/
 
 # ARIS runtime state (per-project traces, caches, installed-skills manifest)
 .aris/
+
+# ARIS Discovery campaign state and generated outputs
+.research/
+research_output/
+.research_output.*
+*.egg-info/

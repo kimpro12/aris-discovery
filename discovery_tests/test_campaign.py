@@ -1,0 +1,100 @@
+"""Regressions crossing campaign decisions, persisted state and execution."""
+
+import copy
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+from discovery.campaign import Campaign, CampaignPaused
+from discovery.config import load
+from discovery.knowledge import notes_snapshot, source_entries, synthesize
+from discovery.providers import Provider
+from discovery.science import pilot_decision, shortlist, validate_experiment, validate_supervision
+from discovery.state import read
+
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples/cpu/research_config.yaml"
+
+
+class CampaignTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.config = load(EXAMPLE)
+        self.provider = Provider(self.config, self.root)
+        self.hypotheses = self.provider.ask("researcher", "hypotheses", {"count": 2})["hypotheses"]
+
+    def test_full_demo_pauses_resumes_and_preserves_results(self):
+        self.config["research_loop"]["human_checkpoint"] = "after_each_round"
+        campaign = Campaign(self.config, EXAMPLE, self.root)
+        with self.assertRaisesRegex(CampaignPaused, "Round 1 awaits"):
+            campaign.run()
+        state = campaign.state()
+        self.assertEqual([row["decision"] for row in state["pilot_results"]], ["PROMOTE", "KILL", "KILL"])
+        self.assertEqual(state["rounds"][0]["results"][0]["spec"]["num_seeds"], 1)
+        before = campaign.runner.status()["jobs"]
+        campaign.controls(approved_round=1)
+        completed = Campaign(self.config, EXAMPLE, self.root).run()
+        self.assertEqual(completed["phase"], "complete")
+        self.assertEqual(completed["claims"][0]["status"], "CONFIRMED_WITHIN_SCOPE")
+        self.assertEqual(campaign.runner.status()["jobs"], before)
+        self.assertEqual(campaign.runner.status()["spent_gpu_hours"], 0)
+
+    def test_manual_supervisor_context_is_stable_across_resume(self):
+        campaign = Campaign(self.config, EXAMPLE, self.root)
+        with patch.object(campaign.provider, "ask", return_value={}) as ask:
+            campaign._ask("scientific_supervisor", "screen", {"free_vram": 9}, stable_key="test")
+            campaign._ask("scientific_supervisor", "screen", {"free_vram": 8}, stable_key="test")
+        self.assertEqual([call.args[-1] for call in ask.call_args_list], [{"free_vram": 9}] * 2)
+        self.assertEqual(read(self.root / "decisions/test.context.json")["free_vram"], 9)
+
+    def test_notes_keep_citations_and_reject_unknown_sources(self):
+        note_dir = self.root / "notes"
+        note_dir.mkdir()
+        (note_dir / "source.md").write_text("# Paper\nA result with supporting evidence.", encoding="utf-8")
+        notes = notes_snapshot(note_dir, self.root)
+        knowledge = synthesize(notes, self.config["input"], self.provider, self.root, lambda: None)
+        self.assertEqual(knowledge["graph"]["findings"][0]["sources"], [notes[0]["id"]])
+        self.assertIn("supporting evidence", (self.root / notes[0]["snapshot"]).read_text())
+        with self.assertRaisesRegex(ValueError, "provenance"):
+            source_entries({"findings": [{"text": "Invented", "sources": ["unknown"]}]}, [notes[0]["id"]])
+
+    def test_adaptive_seed_and_optional_compute_policy(self):
+        spec = copy.deepcopy(self.hypotheses[0]["pilot"])
+        self.assertEqual(validate_experiment(spec, {"h01"})["num_seeds"], 1)
+        spec["num_seeds"] = 3
+        with self.assertRaisesRegex(ValueError, "nondeterminism"):
+            validate_experiment(spec, {"h01"})
+        spec["minimum_viable_configuration"]["deterministic"] = False
+        spec["seed_count_justification"] = "The estimated difference is below observed seed variance."
+        spec["estimated_gpu_hours"] = 0.5
+        optional = dict(spec, priority="P3", estimated_gpu_hours=3)
+        too_expensive = dict(spec, estimated_gpu_hours=2)
+        answer = {"recommended_experiments": [optional, spec, too_expensive], "optional_experiments_backlog": []}
+        selected, backlog = shortlist(answer, self.config["scientific_policy"], 1)
+        self.assertEqual([job["num_seeds"] for job in selected], [3])
+        self.assertEqual(len(backlog), 2)
+        self.assertEqual(pilot_decision(self.hypotheses[0], {"status": "failed"}), "RETRY")
+
+    def test_claim_requires_measured_confirmation(self):
+        raw = [{"id": "pilot", "hypothesis_id": "h01", "status": "succeeded",
+                "metrics": {"effect": 0.3}, "rigor": "exploration"}]
+        answer = self.provider.ask("scientific_supervisor", "supervise", {"evidence": raw})
+        answer["claims"][0]["status"] = "CONFIRMED_WITHIN_SCOPE"
+        with self.assertRaisesRegex(ValueError, "confirmation experiment"):
+            validate_supervision(answer, self.hypotheses, raw)
+
+    def test_branches_have_a_durable_cap(self):
+        campaign = Campaign(self.config, EXAMPLE, self.root)
+        state = campaign.state()
+        settings = dict(self.config["research_loop"], max_active_branches=1)
+        items = [row["pilot"] for row in self.hypotheses]
+        first = campaign._branch(state, {"decision": "BRANCH", "decision_rationale": "Test both"}, items, 1, settings)
+        self.assertEqual([item["hypothesis_id"] for item in first], ["h01"])
+        second = campaign._branch(state, {"decision": "PIVOT", "decision_rationale": "Evidence changes direction"},
+                                  items[1:], 2, settings)
+        self.assertEqual([item["hypothesis_id"] for item in second], ["h02"])
+        self.assertEqual([branch["status"] for branch in state["branches"]], ["pivoted", "active"])

@@ -1,3 +1,50 @@
+# ARIS Discovery
+
+Compute-budgeted ML research from Markdown paper notes. This fork adds the
+`research` command for knowledge synthesis, falsifiable hypotheses, cheap CPU
+or GPU pilots, adaptive scientific supervision, code auditing and a
+claim-to-evidence research package.
+
+```bash
+python -m pip install -e .
+research --config examples/cpu/research_config.yaml validate
+research --config examples/cpu/research_config.yaml run
+research --config examples/cpu/research_config.yaml status
+```
+
+The example runs tiny deterministic Python experiments with mock providers. It
+requires Linux with pidfd support and Python 3.10+. Its findings are synthetic.
+[Example output](examples/cpu/example_research_output.zip) is included.
+
+For a live campaign, first run `research init`. Put notes in
+`input/paper_notes/` and edit `input/research_config.yaml`. Run
+`research doctor`, then `research validate` and `research run`. Set
+`--config` and `--state-dir` before the subcommand when operating several
+campaigns. Paths declared in the config are relative to the config file.
+
+- [Model integration](MODEL_INTEGRATION.md) covers Antigravity Gemini 4 Neon,
+  GPT-6.2 Sol Responses API and the default manual supervisor bridge.
+- [Scientific supervisor](SCIENTIFIC_SUPERVISOR_PROTOCOL.md) and
+  [code audit](CODE_AUDIT_PROTOCOL.md) document the scientific decisions and
+  executable engineering gate.
+- [GPU optimization](GPU_OPTIMIZATION_GUIDE.md) describes the hardware probe,
+  reference comparisons and when optimization pays off.
+- [Architecture](ARCHITECTURE.md), [upstream audit](UPSTREAM_AUDIT.md) and
+  [implementation status](IMPLEMENTATION_STATUS.md) describe the integration
+  boundaries and verified paths.
+
+`research approve` releases a completed round's human checkpoint.
+`research pause` lets the owned job finish before the campaign advances.
+`research resume` continues a paused campaign or reads a supplied manual
+response. `research stop --job ID` cancels one running job.
+`research stop` emergency-stops all jobs owned by the campaign.
+`research report` refreshes the output from the durable state.
+
+The upstream ARIS docs and skills follow. The upstream code is licensed under
+[MIT](LICENSE) and attributed to wanshuiyin and contributors.
+
+---
+
 # Auto-claude-code-research-in-sleep (ARIS ⚔️🌙)
 
 <p align="center">

@@ -1,0 +1,581 @@
+"""Review, measure and freeze executable experiment recipes."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import importlib.metadata
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+
+from .execution import BudgetExceeded
+
+
+class EngineeringBlocked(RuntimeError):
+    """An experiment has not cleared its executable engineering gates."""
+
+
+_AUDIT_FOCUS = (
+    ("mathematical intent and algorithm", "reproducibility and numeric correctness"),
+    ("evaluation, baseline fairness and leakage", "edge cases and implementation defects"),
+    ("GPU performance and numerical equivalence", "reproducibility and checkpointing"),
+    ("adversarial bug finding", "evaluation artifacts and result measurement"),
+    ("GPU-specific hardware and throughput", "data sampling and controls"),
+)
+_BLOCKERS = {"CRITICAL", "HIGH"}
+_SEVERITIES = _BLOCKERS | {"MEDIUM", "LOW", "INFO"}
+_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_EXECUTION_CONTRACT = {
+    "python": "Executable entry points and arguments only, no shell recipes.",
+    "working_directory": "The job directory. Use RESEARCH_SOURCE to locate bundled files.",
+    "artifact_paths": "Put all generated files in RESEARCH_JOB_DIR or RESEARCH_CHECKPOINT.",
+    "results": "Write one finite JSON object at RESEARCH_RESULT. Check commands return passed: true on success.",
+    "benchmark": (
+        "Run comparable warmed representative inputs with the same workload, seed, units and metric definitions. "
+        "Record measured throughput and peak_vram_mb plus the scientific results being compared for equivalence. "
+        "Include conditions (sample count, fixture and seed) and throughput_unit to record comparability. "
+        "For obvious low-payoff optimization, omit the benchmark and explain why."
+    ),
+    "preflight": "Use CPU checks where scientifically feasible and minimal GPU checks for CUDA-sensitive behavior.",
+}
+
+
+def _json(value):
+    return json.dumps(value, sort_keys=True, allow_nan=False, ensure_ascii=False)
+
+
+def _fingerprint(value):
+    return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
+
+
+def _read(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _write(path, value):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            print(_json(value), file=stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _device_precisions(capability):
+    types = ["fp32", "fp64"]
+    try:
+        major, minor = [int(part) for part in capability.split(".")]
+    except (ValueError, AttributeError):
+        return types
+    if (major, minor) >= (5, 3):
+        types.append("fp16")
+    if major >= 8:
+        types.extend(("bf16", "tf32"))
+    if (major, minor) >= (8, 9):
+        types.append("fp8_hardware")
+    return types
+
+
+def detect_hardware():
+    """Probe installed software and physical devices without launching a workload."""
+    report = {
+        "platform": sys.platform,
+        "python": sys.version.split()[0],
+        "cpu_cores": os.cpu_count(),
+        "total_ram_mb": None,
+        "gpus": [],
+        "packages": {},
+    }
+    try:
+        report["total_ram_mb"] = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES")) // 2**20
+    except (AttributeError, OSError, ValueError):
+        pass
+    for name in ("torch", "triton", "flash-attn", "xformers", "numpy"):
+        try:
+            report["packages"][name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    if "torch" in report["packages"]:
+        try:
+            result = subprocess.run(
+                [sys.executable, "-c", "import torch; print(torch.version.cuda or '')"],
+                capture_output=True, text=True, check=True, timeout=12,
+            )
+            report["torch_cuda_build"] = result.stdout.strip() or None
+        except (OSError, subprocess.SubprocessError):
+            report["torch_cuda_build"] = None
+    if not shutil.which("nvidia-smi"):
+        return report
+    try:
+        result = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,compute_cap,memory.total,memory.free,driver_version",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True, text=True, check=True, timeout=8,
+        )
+        for row in csv.reader(result.stdout.splitlines(), skipinitialspace=True):
+            device_id, name, capability, total, free, driver = row
+            report["gpus"].append(
+                {
+                    "index": int(device_id),
+                    "name": name,
+                    "compute_capability": capability,
+                    "total_vram_mb": int(total),
+                    "free_vram_mb": int(free),
+                    "driver": driver,
+                    "hardware_precisions": _device_precisions(capability),
+                }
+            )
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        report["gpu_probe_error"] = type(exc).__name__
+    return report
+
+
+def _bundle_path(name):
+    if not isinstance(name, str) or len(name) > 240 or "\\" in name or "\x00" in name:
+        raise EngineeringBlocked("A bundle filename is invalid")
+    path = PurePosixPath(name)
+    if not path.parts or path.is_absolute() or path.as_posix() != name or any(
+        part in {"..", "."} or part.startswith(".") for part in path.parts
+    ):
+        raise EngineeringBlocked(f"Invalid bundle path: {name!r}")
+    return path
+
+
+def _recipe(value, files):
+    if not isinstance(value, dict):
+        raise EngineeringBlocked("A command recipe must be an object")
+    script = value.get("script")
+    args = value.get("args", [])
+    if (
+        not isinstance(script, str)
+        or not script.endswith(".py")
+        or script not in files
+        or not isinstance(args, list)
+        or any(not isinstance(arg, str) or "\x00" in arg for arg in args)
+        or not isinstance(value.get("use_gpu", True), bool)
+    ):
+        raise EngineeringBlocked("A recipe must name a bundled Python file and valid argument list")
+    return {"script": script, "args": args, "use_gpu": value.get("use_gpu", True)}
+
+
+def _bundle(response):
+    files = response.get("files")
+    if not isinstance(files, dict) or not files or len(files) > 64:
+        raise EngineeringBlocked("Provider response requires 1–64 bundled source files")
+    total_bytes = 0
+    paths = set()
+    for name, content in files.items():
+        path = _bundle_path(name)
+        paths.add(path)
+        if not isinstance(content, str) or "\x00" in content:
+            raise EngineeringBlocked(f"File {name!r} must contain UTF-8 text")
+        total_bytes += len(content.encode("utf-8"))
+    if total_bytes > 500_000 or any(set(path.parents) & paths for path in paths):
+        raise EngineeringBlocked("The source bundle is too large or has overlapping paths")
+    tests = response.get("tests")
+    if not isinstance(tests, list) or not 2 <= len(tests) <= 12:
+        raise EngineeringBlocked("Provide 2–12 required correctness and sanity checks")
+    valid_tests = []
+    for test in tests:
+        recipe = _recipe(test, files)
+        kind = test.get("kind")
+        if kind not in {"correctness", "sanity"}:
+            raise EngineeringBlocked("Check kind must be correctness or sanity")
+        if recipe["script"] == response.get("script") and recipe["args"] == response.get("args", []):
+            raise EngineeringBlocked("The full experiment cannot serve as its own preflight check")
+        valid_tests.append({**recipe, "kind": kind})
+    if {test["kind"] for test in valid_tests} != {"correctness", "sanity"}:
+        raise EngineeringBlocked("Both correctness and sanity checks are required")
+    benchmark = response.get("benchmark")
+    equivalence = response.get("equivalence_metrics", [])
+    if not isinstance(equivalence, list) or any(
+        not isinstance(key, str) or not key or key in {"throughput", "peak_vram_mb", "unstable"}
+        for key in equivalence
+    ) or len(set(equivalence)) != len(equivalence):
+        raise EngineeringBlocked("Equivalence metrics must be distinct scientific result fields")
+    if benchmark is not None:
+        benchmark = _recipe(benchmark, files)
+        if not equivalence:
+            raise EngineeringBlocked("A benchmark needs scientific equivalence metrics")
+        if benchmark["script"] == response.get("script") and benchmark["args"] == response.get("args", []):
+            raise EngineeringBlocked("Benchmark recipe must be smaller than the full experiment")
+    return {
+        **_recipe(response, files),
+        "files": files,
+        "tests": valid_tests,
+        "benchmark": benchmark,
+        "equivalence_metrics": equivalence,
+        "rationale": str(response.get("rationale", "")),
+    }
+
+
+def _audit_findings(response, files):
+    findings = response.get("findings")
+    if not isinstance(findings, list):
+        raise EngineeringBlocked("Audit must return findings as a list")
+    fields = ("finding_id", "severity", "file", "description", "evidence", "scientific_impact", "recommended_fix")
+    found = set()
+    for finding in findings:
+        if not isinstance(finding, dict) or any(
+            not isinstance(finding.get(field), str) or not finding[field].strip() for field in fields
+        ):
+            raise EngineeringBlocked("Audit contains an incomplete finding")
+        code = files.get(finding["file"])
+        lines = finding.get("line_range")
+        line_count = max(1, len(code.splitlines())) if code is not None else 0
+        if (
+            finding["severity"] not in _SEVERITIES
+            or finding["finding_id"] in found
+            or not isinstance(lines, list)
+            or len(lines) != 2
+            or any(type(line) is not int for line in lines)
+            or not 1 <= lines[0] <= lines[1] <= line_count
+        ):
+            raise EngineeringBlocked("Audit finding must have a distinct ID, valid severity and source line range")
+        found.add(finding["finding_id"])
+    return findings
+
+
+def _equivalent(reference, candidate, absolute, relative):
+    if isinstance(reference, bool) or isinstance(candidate, bool):
+        return type(reference) is type(candidate) and reference == candidate
+    if isinstance(reference, (int, float)) and isinstance(candidate, (int, float)):
+        return math.isclose(reference, candidate, rel_tol=relative, abs_tol=absolute)
+    if isinstance(reference, list) and isinstance(candidate, list):
+        return len(reference) == len(candidate) and all(
+            _equivalent(a, b, absolute, relative) for a, b in zip(reference, candidate)
+        )
+    if isinstance(reference, dict) and isinstance(candidate, dict):
+        return reference.keys() == candidate.keys() and all(
+            _equivalent(value, candidate[key], absolute, relative) for key, value in reference.items()
+        )
+    return type(reference) is type(candidate) and reference == candidate
+
+
+def _numeric(value):
+    try:
+        return type(value) in {int, float} and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _valid_benchmark(metrics, fields, ran_on_gpu):
+    return (
+        isinstance(metrics, dict)
+        and _numeric(metrics.get("throughput"))
+        and metrics["throughput"] > 0
+        and _numeric(metrics.get("peak_vram_mb"))
+        and metrics["peak_vram_mb"] >= 0
+        and (not ran_on_gpu or metrics["peak_vram_mb"] > 0)
+        and all(field in metrics for field in fields)
+    )
+
+
+class _Preparation:
+    def __init__(self, root, job, provider, runner, config, before_step):
+        if not isinstance(job.get("id"), str) or not _JOB_ID.fullmatch(job["id"]):
+            raise EngineeringBlocked("Experiment ID contains unsupported characters")
+        self.job = {key: val for key, val in job.items() if key not in {"script", "args"}}
+        self.folder = Path(root) / "engineering" / self.job["id"]
+        self.provider = provider
+        self.runner = runner
+        self.before_step = before_step
+        self.config = config.get("performance", {})
+        self.audit = config.get("code_audit", {})
+        self.runner_config = config.get("execution", {})
+        self.gpus = self.job.get("gpu_ids", self.runner_config.get("gpu_ids", []))
+        self.kernel_policy = config.get("models", {})
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.context = _fingerprint(
+            {"job": self.job, "performance": self.config, "audit": self.audit,
+             "gpu_ids": self.gpus, "models": self.kernel_policy}
+        )
+        pointer = self.folder / "context.json"
+        if pointer.exists() and _read(pointer) != self.context:
+            raise EngineeringBlocked("Experiment ID already committed to another specification; use a new ID")
+        if not pointer.exists():
+            _write(pointer, self.context)
+        snapshot = self.folder / "hardware.json"
+        if not snapshot.exists():
+            _write(snapshot, detect_hardware())
+        self.hardware = _read(snapshot)
+        detected_ids = {gpu["index"] for gpu in self.hardware["gpus"]}
+        if set(self.gpus) - detected_ids:
+            raise EngineeringBlocked("A requested GPU was absent from the local NVIDIA device probe")
+
+    def _call(self, role, stage, task, payload, *, fresh=False):
+        self.before_step()
+        path = self.folder / "provider_responses" / f"{stage}.json"
+        request = {"role": role, "task": task, "payload": payload, "fresh": fresh}
+        if path.exists():
+            cached = _read(path)
+            if cached["request"] != _fingerprint(request):
+                raise EngineeringBlocked(f"Provider context for {stage} changed while resuming")
+            return cached["response"]
+        result = self.provider.ask(role, task, payload, fresh=fresh)
+        if not isinstance(result, dict):
+            raise EngineeringBlocked(f"Provider returned a non-object for {stage}")
+        _write(path, {"request": _fingerprint(request), "response": result})
+        return result
+
+    def _build(self, label, task, details):
+        response = self._call(
+            "executor", f"{label}-{task}", task,
+            {"job": self.job, "hardware": self.hardware, "details": details,
+             "execution_contract": _EXECUTION_CONTRACT},
+        )
+        if task == "optimize" and response.get("skip") is True:
+            return None, str(response.get("rationale", "Provider deferred optimization"))
+        bundle = _bundle(response)
+        if self.gpus and not bundle["use_gpu"]:
+            raise EngineeringBlocked("An implementation cannot change the experiment's GPU allocation")
+        folder = self.folder / label
+        manifest = folder / "bundle.json"
+        source = folder / "source"
+        if not manifest.exists():
+            for name, text in bundle["files"].items():
+                target = source / name
+                target.parent.mkdir(exist_ok=True, parents=True)
+                target.write_text(text, encoding="utf-8")
+            _write(manifest, bundle)
+        if _read(manifest) != bundle:
+            raise EngineeringBlocked("On-disk source manifest has changed")
+        self._verify_source(source, bundle)
+        return bundle, source
+
+    @staticmethod
+    def _verify_source(source, bundle):
+        if source.is_symlink() or not source.is_dir():
+            raise EngineeringBlocked("The staged code directory is unavailable or linked")
+        all_paths = list(source.rglob("*"))
+        if any(path.is_symlink() for path in all_paths):
+            raise EngineeringBlocked("Code snapshot contains a symlink")
+        if {path.relative_to(source).as_posix() for path in all_paths if not path.is_dir()} != bundle["files"].keys():
+            raise EngineeringBlocked("Code snapshot does not match its audited file inventory")
+        if any(
+            (source / name).read_bytes().decode("utf-8") != content for name, content in bundle["files"].items()
+        ):
+            raise EngineeringBlocked("Code snapshot was edited after staging")
+
+    def _audits(self, label, bundle, stage):
+        requested = self.audit.get("auditor_count", "adaptive")
+        count = requested if requested != "adaptive" else (3 if sum(map(len, bundle["files"].values())) > 24000 else 2)
+        if type(count) is not int or not 1 <= count <= len(_AUDIT_FOCUS):
+            raise EngineeringBlocked("Set code_audit.auditor_count to adaptive or an integer from 1 to 5")
+        focus = [[] for _ in range(count)]
+        for index, areas in enumerate(_AUDIT_FOCUS):
+            focus[index % count].extend(areas)
+        fingerprint = _fingerprint(bundle)
+
+        def inspect(index):
+            key = f"{label}-{stage}-{index + 1}"
+            payload = {
+                "job": self.job, "bundle": bundle, "source_hash": fingerprint,
+                "hardware": self.hardware, "focus": focus[index], "stage": stage, "version": label,
+                "execution_contract": _EXECUTION_CONTRACT,
+                "line_range_format": "inclusive [first_line, last_line] in a provided source file",
+            }
+            response = self._call("code_auditor", key, "audit", payload, fresh=True)
+            findings = _audit_findings(response, bundle["files"])
+            _write(
+                self.folder / "audits" / f"{key}.json",
+                {"focus": focus[index], "source_hash": fingerprint,
+                 "stage": stage, "fresh_context_requested": True, "findings": findings},
+            )
+            return findings
+
+        with ThreadPoolExecutor(max_workers=count) as pool:
+            reports = list(pool.map(inspect, range(count)))
+        return [finding for report in reports for finding in report]
+
+    def _run_recipe(self, label, bundle, source, recipe, *, category):
+        self.before_step()
+        self._verify_source(source, bundle)
+        path = self.folder / category / f"{label}.json"
+        if path.exists():
+            return _read(path)
+        limit_key = "benchmark_timeout_seconds" if category == "benchmarks" else "check_timeout_seconds"
+        timeout = min(self.job["timeout_seconds"], self.config.get(limit_key, 40))
+        run_id = f"{self.job['id'][:55]}.eng.{self.context[:20]}.{label}"
+        job = {
+            **self.job,
+            "id": run_id, "script": recipe["script"], "args": recipe["args"],
+            "timeout_seconds": timeout, "gpu_ids": self.gpus if recipe["use_gpu"] else [],
+        }
+        # A checkpoint of the main job belongs to the main recipe.
+        job.pop("resume_from", None)
+        result = self.runner.run(job, source)
+        self._verify_source(source, bundle)
+        _write(path, result)
+        return result
+
+    def _checks(self, label, bundle, source, stage):
+        failures = []
+        for index, recipe in enumerate(bundle["tests"], 1):
+            result = self._run_recipe(
+                f"{label}-{stage}-{index}", bundle, source, recipe, category="checks",
+            )
+            if result.get("status") != "succeeded" or (result.get("metrics") or {}).get("passed") is not True:
+                failures.append({"recipe": recipe, "result": result})
+        return failures
+
+    def _benchmark(self, label, bundle, source):
+        recipe = bundle["benchmark"]
+        if recipe is None:
+            return None
+        result = self._run_recipe(label, bundle, source, recipe, category="benchmarks")
+        metrics = result.get("metrics")
+        if result.get("status") != "succeeded" or not _valid_benchmark(
+            metrics, bundle["equivalence_metrics"], bool(self.gpus and recipe["use_gpu"])
+        ):
+            return None
+        return {"metrics": metrics, "elapsed_seconds": result.get("elapsed_seconds")}
+
+    def _references(self):
+        cycles = self.audit.get("max_audit_cycles", 10)
+        if type(cycles) is not int or not 1 <= cycles <= 99:
+            raise EngineeringBlocked("Set code_audit.max_audit_cycles to an integer from 1 to 99")
+        task, details = "implement", {}
+        for cycle in range(1, cycles + 1):
+            label = f"reference-{cycle:02d}"
+            bundle, source = self._build(label, task, details)
+            preliminary = self._audits(label, bundle, "preflight")
+            blockers = [finding for finding in preliminary if finding["severity"] in _BLOCKERS]
+            if blockers:
+                task, details = "repair", {"bundle": bundle, "blocking_findings": blockers}
+                continue
+            failures = self._checks(label, bundle, source, "preflight")
+            if failures:
+                task, details = "repair", {"bundle": bundle, "failed_checks": failures}
+                continue
+            # Review the release even when optimization is skipped or rejected.
+            final = self._audits(label, bundle, "release")
+            blockers = [finding for finding in final if finding["severity"] in _BLOCKERS]
+            if blockers:
+                task, details = "repair", {"bundle": bundle, "blocking_findings": blockers}
+                continue
+            return label, bundle, source
+        raise EngineeringBlocked("Audit cycle limit reached with unresolved findings or required-check failures")
+
+    def _choose_implementation(self, label, reference, reference_source):
+        if not self.config.get("enabled", True) or reference["benchmark"] is None:
+            return label, reference, reference_source, {"outcome": "SKIPPED", "reason": "Disabled or no benchmark supplied"}
+        baseline_result = self._benchmark(label, reference, reference_source)
+        if baseline_result is None:
+            return label, reference, reference_source, {
+                "outcome": "SKIPPED", "reason": "Reference benchmark failed or lacked usable measurements",
+            }
+        candidate_label = "optimization"
+        candidate, source_or_reason = self._build(
+            candidate_label, "optimize",
+            {"bundle": reference, "reference_benchmark": baseline_result,
+             "min_speedup": self.config.get("min_speedup", 1.05)},
+        )
+        verdict = {"outcome": "REJECTED", "reference": baseline_result}
+        if candidate is None:
+            return label, reference, reference_source, {**verdict, "outcome": "SKIPPED", "reason": source_or_reason}
+        fixtures = [reference["benchmark"], *reference["tests"]]
+        if (
+            candidate["benchmark"] != reference["benchmark"]
+            or candidate["tests"] != reference["tests"]
+            or set(candidate["equivalence_metrics"]) != set(reference["equivalence_metrics"])
+            or candidate["use_gpu"] != reference["use_gpu"]
+            or any(candidate["files"].get(recipe["script"]) != reference["files"][recipe["script"]]
+                   for recipe in fixtures)
+        ):
+            return label, reference, reference_source, {
+                **verdict, "reason": "Candidate changed the benchmark/equivalence contract",
+            }
+        preliminary = self._audits(candidate_label, candidate, "preflight")
+        if any(finding["severity"] in _BLOCKERS for finding in preliminary):
+            return label, reference, reference_source, {**verdict, "reason": "Optimization audit reported blockers"}
+        source = source_or_reason
+        failures = self._checks(candidate_label, candidate, source, "preflight")
+        if failures:
+            return label, reference, reference_source, {**verdict, "reason": "Candidate failed required checks"}
+        candidate_result = self._benchmark(candidate_label, candidate, source)
+        if candidate_result is None:
+            return label, reference, reference_source, {**verdict, "reason": "Candidate benchmark lacked usable measurements"}
+        absolute = self.config.get("equivalence_abs_tolerance", 1e-8)
+        relative = self.config.get("equivalence_rel_tolerance", 1e-6)
+        baseline = baseline_result["metrics"]
+        measured = candidate_result["metrics"]
+        if any(
+            baseline.get(key) != measured.get(key)
+            for key in ("conditions", "throughput_unit")
+            if key in baseline or key in measured
+        ):
+            return label, reference, reference_source, {
+                **verdict, "candidate": candidate_result, "reason": "Candidate benchmark workload or units changed",
+            }
+        speedup = measured["throughput"] / baseline["throughput"]
+        if not _numeric(speedup):
+            return label, reference, reference_source, {**verdict, "reason": "Throughput ratio was not finite"}
+        verdict.update({"candidate": candidate_result, "speedup": speedup})
+        if not all(
+            _equivalent(baseline[key], measured[key], absolute, relative) for key in reference["equivalence_metrics"]
+        ):
+            return label, reference, reference_source, {**verdict, "reason": "Scientific outputs diverged from the reference"}
+        if speedup < self.config.get("min_speedup", 1.05):
+            return label, reference, reference_source, {**verdict, "reason": "Measured speedup fell below configured threshold"}
+        final = self._audits(candidate_label, candidate, "release")
+        if any(finding["severity"] in _BLOCKERS for finding in final):
+            return label, reference, reference_source, {**verdict, "reason": "Optimization release audit reported blockers"}
+        return candidate_label, candidate, source, {**verdict, "outcome": "ACCEPTED"}
+
+    def run(self):
+        gate = self.folder / "gate.json"
+        if gate.exists():
+            selected = _read(gate)
+            source = self.folder / selected["source_dir"]
+            bundle = _read(source.parent / "bundle.json")
+            if selected["source_hash"] != _fingerprint(bundle):
+                raise EngineeringBlocked("Saved approval no longer matches the staged code")
+            self._verify_source(source, bundle)
+            return source, bundle
+        reference_label, reference, reference_source = self._references()
+        try:
+            label, bundle, source, verdict = self._choose_implementation(reference_label, reference, reference_source)
+        except (BudgetExceeded, EngineeringBlocked) as exc:
+            label, bundle, source = reference_label, reference, reference_source
+            verdict = {"outcome": "SKIPPED" if isinstance(exc, BudgetExceeded) else "REJECTED", "reason": str(exc)}
+        self._verify_source(source, bundle)
+        _write(self.folder / "benchmarks" / "decision.json", verdict)
+        _write(
+            gate,
+            {"source_dir": source.relative_to(self.folder).as_posix(), "source_hash": _fingerprint(bundle),
+             "script": bundle["script"], "args": bundle["args"], "unresolved_critical": 0, "unresolved_high": 0,
+             "checks": "PASS", "passed": True, "audit_scope": label, "optimization": verdict["outcome"]},
+        )
+        (self.folder / "blocked.json").unlink(missing_ok=True)
+        return source, bundle
+
+
+def prepare(root, job, provider, runner, config, *, before_step=None):
+    """Return code that passed required checks and independent release audits.
+
+    The caller launches the returned snapshot with the recipe copied into `job`.
+    """
+    controller = _Preparation(root, job, provider, runner, config, before_step or (lambda: None))
+    try:
+        source, bundle = controller.run()
+    except EngineeringBlocked as exc:
+        _write(controller.folder / "blocked.json", {"reason": str(exc)})
+        raise
+    job.update({"script": bundle["script"], "args": bundle["args"]})
+    return source
