@@ -11,7 +11,7 @@ from pathlib import Path
 from .engineering import EngineeringBlocked, detect_hardware, prepare
 from .execution import BudgetExceeded, ExecutionError, Runner
 from .knowledge import notes_snapshot, retrieve, synthesize
-from .monitor import CampaignMonitor
+from .monitor import CampaignMonitor, cleanup_disk, diagnose_job_failure
 from .providers import Provider
 from .science import (TERMINAL_DECISIONS, pilot_decision, shortlist, validate_experiment,
                       validate_hypotheses, validate_screen, validate_supervision)
@@ -229,6 +229,17 @@ class Campaign:
                              before_step=self.check_control)
             self.check_control()
             outcome = self.runner.run(job, source)
+            if outcome.get("status") != "succeeded":
+                diagnosis = diagnose_job_failure(outcome.get("job_dir"))
+                if diagnosis is not None:
+                    outcome = dict(outcome, failure_diagnosis=diagnosis)
+                    mon_cfg = self.config.get("monitoring", {})
+                    if diagnosis["kind"] == "disk_full" and mon_cfg.get("auto_cleanup_disk", True):
+                        outcome["disk_cleanup_actions"] = cleanup_disk(
+                            self.root,
+                            runner_status=self.runner.status(),
+                            target_free_gb=float(mon_cfg.get("target_free_disk_gb", 12)),
+                        )
             gate = read(self.root / "engineering" / job["id"] / "gate.json", {})
             return result | outcome | {"engineering_gate": gate}
         except EngineeringBlocked as error:
@@ -287,6 +298,7 @@ class Campaign:
             "evidence": evidence, "branches": state["branches"], "claims": state["claims"],
             "negative_results": [job for job in evidence if job.get("decision") == "KILL"],
             "resources": resources, "hardware": detect_hardware(),
+            "health": read(self.root / "health" / "latest.json"),
             "cached_computations": [job["id"] for job in evidence if job["status"] == "succeeded"],
             "novelty": state.get("novelty", {}), "optional_backlog": state["backlog"],
             "protocol": self._protocol(), "research_policy": settings,

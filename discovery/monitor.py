@@ -1,4 +1,4 @@
-"""Periodic host, GPU, disk, and OOM health monitoring for long-running campaigns."""
+"""Periodic host, GPU, disk, and OOM health monitoring with safe auto-remediation."""
 
 from __future__ import annotations
 
@@ -8,23 +8,27 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .state import atomic_write, write
+from .state import write
 
-OOM_PATTERNS = (
+CUDA_OOM_PATTERNS = (
     re.compile(r"CUDA out of memory", re.IGNORECASE),
     re.compile(r"torch\.(?:cuda\.)?OutOfMemoryError", re.IGNORECASE),
-    re.compile(r"\bOutOfMemoryError\b"),
     re.compile(r"CUBLAS_STATUS_ALLOC_FAILED", re.IGNORECASE),
     re.compile(r"HIP out of memory", re.IGNORECASE),
+)
+HOST_OOM_PATTERNS = (
+    re.compile(r"\bOutOfMemoryError\b"),
     re.compile(r"Cannot allocate memory", re.IGNORECASE),
     re.compile(r"\b(?:Killed|SIGKILL)\b"),
     re.compile(r"exit(?:ed with)? code (?:-9|137)\b", re.IGNORECASE),
 )
+OOM_PATTERNS = CUDA_OOM_PATTERNS + HOST_OOM_PATTERNS
 DISK_FULL_PATTERNS = (
     re.compile(r"No space left on device", re.IGNORECASE),
     re.compile(r"\bENOSPC\b"),
@@ -37,9 +41,14 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _dir_size_gb(path: Path, max_entries: int = 50000) -> float | None:
+def _hf_cache_root() -> Path:
+    hf_env = os.environ.get("HF_HOME") or os.environ.get("HF_HUB_CACHE")
+    return Path(hf_env).expanduser() if hf_env else Path.home() / ".cache" / "huggingface"
+
+
+def _dir_size_bytes(path: Path, max_entries: int = 50000) -> int:
     if not path.exists():
-        return None
+        return 0
     total = 0
     seen = 0
     try:
@@ -47,19 +56,24 @@ def _dir_size_gb(path: Path, max_entries: int = 50000) -> float | None:
             for name in files:
                 seen += 1
                 if seen > max_entries:
-                    return round(total / (1024 ** 3), 2)
+                    return total
                 try:
                     total += (Path(root_dir) / name).lstat().st_size
                 except OSError:
                     continue
     except OSError:
+        return total
+    return total
+
+
+def _dir_size_gb(path: Path, max_entries: int = 50000) -> float | None:
+    if not path.exists():
         return None
-    return round(total / (1024 ** 3), 2)
+    return round(_dir_size_bytes(path, max_entries=max_entries) / (1024 ** 3), 2)
 
 
 def _disk_stats(root: Path) -> tuple[list[dict], float | None]:
-    hf_env = os.environ.get("HF_HOME") or os.environ.get("HF_HUB_CACHE")
-    hf_path = Path(hf_env).expanduser() if hf_env else Path.home() / ".cache" / "huggingface"
+    hf_path = _hf_cache_root()
     candidates = [root, Path("/"), hf_path]
     seen_devs = set()
     disks = []
@@ -134,11 +148,13 @@ def _gpu_stats(gpu_ids: list[int] | None = None) -> list[dict]:
         idx = int(cols[0])
         if wanted is not None and idx not in wanted:
             continue
+
         def _num(val: str) -> float | None:
             try:
                 return float(val)
             except ValueError:
                 return None
+
         mem_used = _num(cols[4]) or 0.0
         mem_total = _num(cols[5]) or 0.0
         gpus.append({
@@ -164,6 +180,181 @@ def _read_tail(path: Path, max_bytes: int = _LOG_TAIL_BYTES) -> str:
             return fh.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def diagnose_job_failure(job_dir: Path | str | None) -> dict | None:
+    """Classify OOM or disk-full failures from job logs and return actionable remediation hints."""
+    if not job_dir:
+        return None
+    base = Path(job_dir)
+    if not base.is_dir():
+        return None
+    for log_name in ("output.log", "worker.log"):
+        tail = _read_tail(base / log_name)
+        if not tail:
+            continue
+        excerpt = "\n".join(tail.splitlines()[-15:])[-1500:]
+        for pat in DISK_FULL_PATTERNS:
+            m = pat.search(tail)
+            if m:
+                return {
+                    "kind": "disk_full",
+                    "log": log_name,
+                    "pattern": m.group(0),
+                    "log_excerpt": excerpt,
+                    "remediation": [
+                        "Safe disk cache cleanup has been requested (pip/uv/tmp/old HuggingFace model caches).",
+                        "Avoid saving unnecessary large intermediate tensors or full model checkpoints to disk.",
+                    ],
+                }
+        for pat in CUDA_OOM_PATTERNS:
+            m = pat.search(tail)
+            if m:
+                return {
+                    "kind": "cuda_oom",
+                    "log": log_name,
+                    "pattern": m.group(0),
+                    "log_excerpt": excerpt,
+                    "remediation": [
+                        "Reduce batch_size by 2x-4x (or micro-batch queries/demos sequentially).",
+                        "Use torch.bfloat16 / float16 (or 4-bit/8-bit quantization if needed) and wrap evaluation in torch.inference_mode().",
+                        "Avoid caching full layer activations/KV tensors across all samples; move scalars to CPU and call gc.collect() + torch.cuda.empty_cache() between conditions.",
+                        "Enable gradient checkpointing if fine-tuning, or use a smaller pretrained model that fits comfortably inside free VRAM.",
+                    ],
+                }
+        for pat in HOST_OOM_PATTERNS:
+            m = pat.search(tail)
+            if m:
+                return {
+                    "kind": "host_oom",
+                    "log": log_name,
+                    "pattern": m.group(0),
+                    "log_excerpt": excerpt,
+                    "remediation": [
+                        "Reduce host RAM footprint: lower DataLoader num_workers, stream datasets instead of materializing all tokenized prompts in RAM, and clear unused objects with gc.collect().",
+                        "If killed by SIGKILL/137 during model loading, load weights with low_cpu_mem_usage=True and torch_dtype=torch.bfloat16.",
+                    ],
+                }
+    return None
+
+
+def _active_job_text(runner_status: dict | None) -> str:
+    chunks = []
+    for job in (runner_status or {}).get("jobs", []):
+        if job.get("status") not in {"starting", "running"}:
+            continue
+        job_dir = Path(job.get("job_dir", ""))
+        for name in ("output.log", "worker.log"):
+            chunks.append(_read_tail(job_dir / name, max_bytes=8192))
+    return "\n".join(chunks).lower()
+
+
+def _safe_rmtree(path: Path) -> float:
+    size_bytes = _dir_size_bytes(path)
+    shutil.rmtree(path, ignore_errors=True)
+    return round(size_bytes / (1024 ** 3), 3)
+
+
+def _min_free_gb(disks: list[dict]) -> float:
+    return min((d["free_gb"] for d in disks), default=float("inf"))
+
+
+def cleanup_disk(
+    root: Path,
+    *,
+    runner_status: dict | None = None,
+    target_free_gb: float = 12.0,
+    min_age_minutes: float = 30.0,
+) -> list[dict]:
+    """Safely reclaim disk space from disposable caches without touching durable campaign state.
+
+    Order of operations:
+      1. Package download caches (~/.cache/pip, ~/.cache/uv) and stale /tmp/discovery-agy-* dirs.
+      2. Leftover checkpoint/ dirs inside already-succeeded campaign jobs (preserves result.json & logs,
+         and preserves failed-job checkpoints needed for resume_from).
+      3. Oldest-unused HuggingFace Hub cached model directories (models--*) not recently touched
+         and not referenced by active running jobs, stopping once free disk reaches target_free_gb.
+    """
+    root = Path(root)
+    actions: list[dict] = []
+    now = time.time()
+    cutoff = now - max(0.0, float(min_age_minutes)) * 60.0
+
+    # 1. Disposable pip/uv caches and stale temporary agy workspaces
+    for label, cache_dir in (
+        ("pip_cache", Path.home() / ".cache" / "pip"),
+        ("uv_cache", Path.home() / ".cache" / "uv"),
+    ):
+        if cache_dir.is_dir():
+            freed = _safe_rmtree(cache_dir)
+            if freed > 0:
+                actions.append({"action": f"clear_{label}", "path": str(cache_dir), "freed_gb": freed})
+
+    tmp_root = Path(tempfile.gettempdir())
+    try:
+        for entry in tmp_root.glob("discovery-agy-*"):
+            if not entry.is_dir():
+                continue
+            try:
+                if entry.stat().st_mtime > cutoff:
+                    continue
+            except OSError:
+                continue
+            freed = _safe_rmtree(entry)
+            if freed > 0:
+                actions.append({"action": "clear_stale_agy_tmp", "path": str(entry), "freed_gb": freed})
+    except OSError:
+        pass
+
+    # 2. Checkpoints of already-succeeded jobs (never touch failed/active jobs or results/logs)
+    for job in (runner_status or {}).get("jobs", []):
+        if job.get("status") != "succeeded":
+            continue
+        ckpt_dir = Path(job.get("job_dir", "")) / "checkpoint"
+        if ckpt_dir.is_dir():
+            freed = _safe_rmtree(ckpt_dir)
+            if freed > 0:
+                actions.append({"action": "clear_succeeded_job_checkpoint", "path": str(ckpt_dir), "freed_gb": freed})
+
+    # Check if we already met target_free_gb before touching HF model cache
+    disks, _ = _disk_stats(root)
+    if _min_free_gb(disks) >= target_free_gb:
+        return actions
+
+    # 3. Evict oldest unused HuggingFace Hub models (models--*) until target_free_gb is met
+    hf_root = _hf_cache_root()
+    hub_dir = hf_root / "hub" if (hf_root / "hub").is_dir() else hf_root
+    if hub_dir.is_dir():
+        active_text = _active_job_text(runner_status)
+        candidates = []
+        try:
+            for entry in hub_dir.iterdir():
+                if not entry.is_dir() or not entry.name.startswith("models--"):
+                    continue
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime > cutoff:
+                    continue
+                # Convert models--org--name to org/name to guard against active use
+                slug = entry.name[len("models--"):].replace("--", "/").lower()
+                if slug and slug in active_text:
+                    continue
+                candidates.append((mtime, entry))
+        except OSError:
+            candidates = []
+
+        candidates.sort(key=lambda item: item[0])
+        for _, entry in candidates:
+            freed = _safe_rmtree(entry)
+            if freed > 0:
+                actions.append({"action": "evict_old_hf_model_cache", "path": str(entry), "freed_gb": freed})
+            disks, _ = _disk_stats(root)
+            if _min_free_gb(disks) >= target_free_gb:
+                break
+
+    return actions
 
 
 def _scan_job_logs(root: Path, runner_status: dict | None, gpus: list[dict], stall_minutes: float) -> tuple[list[dict], list[dict], list[dict]]:
@@ -218,6 +409,7 @@ def collect_health(
     gpu_ids: list[int] | None = None,
     settings: dict | None = None,
     runner_status: dict | None = None,
+    remediation_actions: list[dict] | None = None,
 ) -> dict:
     """Inspect disk, RAM, GPU VRAM/util, job OOM/ENOSPC signatures, and stalled jobs."""
     cfg = settings or {}
@@ -241,14 +433,14 @@ def collect_health(
                 "severity": "CRITICAL",
                 "code": "DISK_CRITICAL",
                 "message": f"Disk {d['path']} critically full: {d['used_pct']}% used ({d['free_gb']} GB free).",
-                "remediation": "Free disk immediately (prune unused HuggingFace cache models or old job artifacts) before resuming.",
+                "remediation": "Auto-cleanup attempted; free additional space (large datasets/models) before resuming.",
             })
         elif d["used_pct"] >= disk_warn_pct:
             alerts.append({
                 "severity": "WARNING",
                 "code": "DISK_WARNING",
                 "message": f"Disk {d['path']} high usage: {d['used_pct']}% used ({d['free_gb']} GB free, HF cache={hf_cache_gb} GB).",
-                "remediation": "Monitor HuggingFace model cache and prune unused checkpoints if free space keeps dropping.",
+                "remediation": "Safe cache cleanup runs automatically when auto_cleanup_disk is enabled.",
             })
 
     if ram and ram.get("used_pct", 0) >= ram_warn_pct:
@@ -256,7 +448,7 @@ def collect_health(
             "severity": "WARNING",
             "code": "RAM_HIGH",
             "message": f"Host RAM usage high: {ram['used_pct']}% ({ram['available_mb']} MB available).",
-            "remediation": "Check for memory leaks or oversized dataset caches; reduce DataLoader workers or batch size.",
+            "remediation": "Reduce DataLoader workers or stream datasets instead of holding everything in RAM.",
         })
 
     for g in gpus:
@@ -265,23 +457,23 @@ def collect_health(
                 "severity": "WARNING",
                 "code": "VRAM_HIGH",
                 "message": f"GPU {g['index']} ({g['name']}) VRAM near capacity: {g['vram_used_mb']}/{g['vram_total_mb']} MB ({g['vram_used_pct']}%).",
-                "remediation": "Reduce batch size, shorten prompt/context batching, or clear cached activations to avoid CUDA OOM.",
+                "remediation": "Lower batch size / context chunk size or clear cached activations to avoid CUDA OOM.",
             })
 
     for hit in oom_hits:
         alerts.append({
-            "severity": "CRITICAL",
+            "severity": "WARNING",
             "code": "OOM_DETECTED",
             "message": f"OOM signature ({hit['pattern']}) in job {hit['job_id']} ({hit['log']}, status={hit['status']}).",
-            "remediation": "Lower batch size / model precision (bf16/int8) or free GPU/host memory before retrying.",
+            "remediation": "OOM diagnosis attached automatically for repair/supervisor (shrink batch_size, use bf16/quantization, empty_cache).",
         })
 
     for hit in disk_hits:
         alerts.append({
-            "severity": "CRITICAL",
+            "severity": "WARNING",
             "code": "DISK_FULL_ERROR",
             "message": f"Disk-full error ({hit['pattern']}) in job {hit['job_id']} ({hit['log']}).",
-            "remediation": "Clean unused HuggingFace cache / temporary artifacts immediately.",
+            "remediation": "Auto-cleanup triggered for disposable caches; verify free space before next job.",
         })
 
     for item in stalled:
@@ -309,6 +501,7 @@ def collect_health(
         "oom_hits": oom_hits,
         "disk_full_hits": disk_hits,
         "stalled_jobs": stalled,
+        "remediation_actions": list(remediation_actions or []),
         "alerts": alerts,
     }
 
@@ -332,17 +525,22 @@ def format_health_summary(snapshot: dict) -> str:
         f"gpu{g['index']}={g['gpu_util_pct']}% vram={g['vram_used_mb']:.0f}/{g['vram_total_mb']:.0f}MB"
         for g in snapshot.get("gpus", [])
     ) or "gpu=none"
+    actions = snapshot.get("remediation_actions") or []
+    freed_total = round(sum(a.get("freed_gb", 0.0) for a in actions), 2)
+    cleanup_str = f" cleaned={len(actions)}({freed_total}GB)" if actions else ""
     lines = [
         f"[monitor {snapshot['timestamp']} status={snapshot['status']}] "
-        f"disk=[{disks}] hf_cache={snapshot.get('hf_cache_gb')}GB {ram_str} {gpus} alerts={len(snapshot.get('alerts', []))}"
+        f"disk=[{disks}] hf_cache={snapshot.get('hf_cache_gb')}GB {ram_str} {gpus}{cleanup_str} alerts={len(snapshot.get('alerts', []))}"
     ]
+    for act in actions:
+        lines.append(f"  [AUTO-REMEDIATE {act['action']}] {act['path']} (freed {act['freed_gb']} GB)")
     for alert in snapshot.get("alerts", []):
         lines.append(f"  [{alert['severity']} {alert['code']}] {alert['message']} -> {alert['remediation']}")
     return "\n".join(lines)
 
 
 class CampaignMonitor:
-    """Background periodic monitor (default every 20 minutes) for OOM, VRAM, RAM, and disk health."""
+    """Background periodic monitor (default every 20 minutes) with auto-cleanup first, pause only as last resort."""
 
     def __init__(
         self,
@@ -378,15 +576,51 @@ class CampaignMonitor:
             settings=self.settings,
             runner_status=runner_status,
         )
+        # Step 1: Attempt safe disk auto-cleanup BEFORE ever considering pausing.
+        needs_cleanup = any(
+            a["code"] in {"DISK_WARNING", "DISK_CRITICAL", "DISK_FULL_ERROR"}
+            for a in snapshot["alerts"]
+        )
+        if needs_cleanup and self.settings.get("auto_cleanup_disk", True):
+            target_free = float(
+                self.settings.get("target_free_disk_gb", max(12.0, float(self.settings.get("min_free_disk_gb", 5)) + 5.0))
+            )
+            actions = cleanup_disk(self.root, runner_status=runner_status, target_free_gb=target_free)
+            if actions:
+                snapshot = collect_health(
+                    self.root,
+                    gpu_ids=self.gpu_ids,
+                    settings=self.settings,
+                    runner_status=runner_status,
+                    remediation_actions=actions,
+                )
+
+        # Record structured OOM advisory if any OOM occurred (never stop/pause on OOM).
+        if snapshot["oom_hits"]:
+            advisory = {
+                "timestamp": snapshot["timestamp"],
+                "oom_hits": snapshot["oom_hits"],
+                "gpus": snapshot["gpus"],
+                "ram": snapshot["ram"],
+                "guidance": (
+                    "Prefer lowering batch_size, using bf16/fp16 or quantization, wrapping inference in "
+                    "torch.inference_mode(), freeing intermediates with gc.collect()+torch.cuda.empty_cache(), "
+                    "or selecting a smaller model rather than terminating the campaign."
+                ),
+            }
+            write(self.root / "health" / "oom_advisory.json", advisory)
+
         record_health(self.root, snapshot)
         try:
             print(format_health_summary(snapshot), file=self.stream, flush=True)
         except Exception:
             pass
+
+        # Step 2 (last resort ONLY): pause only if disk is STILL critically low AFTER auto-cleanup.
         if (
             self.settings.get("auto_pause_on_critical_disk", True)
             and self.on_critical_disk is not None
-            and any(a["code"] in {"DISK_CRITICAL", "DISK_FULL_ERROR"} for a in snapshot["alerts"])
+            and any(a["code"] == "DISK_CRITICAL" for a in snapshot["alerts"])
         ):
             try:
                 self.on_critical_disk(snapshot)

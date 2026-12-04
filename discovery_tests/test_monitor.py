@@ -1,4 +1,4 @@
-"""Tests for periodic 20-minute host/GPU/disk/OOM health monitoring."""
+"""Tests for periodic 20-minute host/GPU/disk/OOM monitoring and auto-remediation."""
 
 import io
 import json
@@ -11,7 +11,13 @@ from unittest.mock import patch
 
 from discovery.cli import main as cli_main
 from discovery.config import load
-from discovery.monitor import CampaignMonitor, collect_health, format_health_summary, record_health
+from discovery.monitor import (
+    CampaignMonitor,
+    cleanup_disk,
+    collect_health,
+    diagnose_job_failure,
+    format_health_summary,
+)
 
 
 class MonitorTest(unittest.TestCase):
@@ -22,14 +28,16 @@ class MonitorTest(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_defaults_enable_20_minute_monitoring(self):
+    def test_defaults_enable_20_minute_monitoring_and_auto_cleanup(self):
         cfg_path = self.root / "research_config.yaml"
         cfg_path.write_text("project:\n  name: monitor-defaults\n", encoding="utf-8")
         cfg = load(cfg_path)
         mon = cfg["monitoring"]
         self.assertTrue(mon["enabled"])
         self.assertEqual(mon["interval_seconds"], 1200)
+        self.assertTrue(mon["auto_cleanup_disk"])
         self.assertTrue(mon["auto_pause_on_critical_disk"])
+        self.assertEqual(mon["target_free_disk_gb"], 12)
 
     def test_detects_oom_disk_full_vram_ram_and_stalled_job(self):
         job_dir = self.root / "execution" / "jobs" / "pilot-000-001"
@@ -71,30 +79,109 @@ class MonitorTest(unittest.TestCase):
         self.assertIn("DISK_CRITICAL", summary)
         self.assertIn("OOM_DETECTED", summary)
 
-    def test_campaign_monitor_writes_history_and_auto_pauses_on_critical_disk(self):
+        diag1 = diagnose_job_failure(job_dir)
+        self.assertEqual(diag1["kind"], "cuda_oom")
+        self.assertTrue(diag1["remediation"])
+        diag2 = diagnose_job_failure(job_dir2)
+        self.assertEqual(diag2["kind"], "disk_full")
+
+    def test_cleanup_disk_evicts_old_hf_and_succeeded_ckpt_but_preserves_failed_ckpt_and_active_model(self):
+        hf_hub = self.root / "hf_home" / "hub"
+        old_model = hf_hub / "models--org--old-model"
+        active_model = hf_hub / "models--org--active-model"
+        old_model.mkdir(parents=True)
+        active_model.mkdir(parents=True)
+        (old_model / "weights.bin").write_bytes(b"x" * 2048)
+        (active_model / "weights.bin").write_bytes(b"y" * 2048)
+        old_ts = time.time() - 3600
+        os.utime(old_model, (old_ts, old_ts))
+        os.utime(active_model, (old_ts, old_ts))
+
+        ok_job = self.root / "execution" / "jobs" / "job-ok"
+        (ok_job / "checkpoint").mkdir(parents=True)
+        (ok_job / "checkpoint" / "tmp.pt").write_bytes(b"z" * 2048)
+        (ok_job / "result.json").write_text('{"ok": true}', encoding="utf-8")
+
+        fail_job = self.root / "execution" / "jobs" / "job-fail"
+        (fail_job / "checkpoint").mkdir(parents=True)
+        (fail_job / "checkpoint" / "resume.pt").write_bytes(b"w" * 2048)
+
+        run_job = self.root / "execution" / "jobs" / "job-run"
+        run_job.mkdir(parents=True)
+        (run_job / "output.log").write_text("Loading org/active-model...\n", encoding="utf-8")
+
+        runner_status = {
+            "jobs": [
+                {"id": "job-ok", "status": "succeeded", "job_dir": str(ok_job)},
+                {"id": "job-fail", "status": "failed", "job_dir": str(fail_job)},
+                {"id": "job-run", "status": "running", "job_dir": str(run_job)},
+            ]
+        }
+
+        low_disk = [{"path": "/", "total_gb": 65.0, "used_gb": 62.0, "free_gb": 3.0, "used_pct": 95.4}]
+        with (
+            patch.dict(os.environ, {"HF_HOME": str(self.root / "hf_home")}),
+            patch("discovery.monitor._disk_stats", return_value=(low_disk, 1.0)),
+            patch("discovery.monitor._dir_size_bytes", return_value=2 * 1024 ** 3),
+        ):
+            actions = cleanup_disk(self.root, runner_status=runner_status, target_free_gb=12.0, min_age_minutes=30.0)
+
+        action_names = [a["action"] for a in actions]
+        self.assertIn("clear_succeeded_job_checkpoint", action_names)
+        self.assertIn("evict_old_hf_model_cache", action_names)
+        self.assertFalse(old_model.exists())
+        self.assertTrue(active_model.exists())
+        self.assertTrue((ok_job / "result.json").exists())
+        self.assertFalse((ok_job / "checkpoint").exists())
+        self.assertTrue((fail_job / "checkpoint" / "resume.pt").exists())
+
+    def test_campaign_monitor_recovers_via_auto_cleanup_without_pausing(self):
         paused_snapshots = []
         buf = io.StringIO()
-        fake_disks = [{"path": "/", "total_gb": 65.0, "used_gb": 62.0, "free_gb": 3.0, "used_pct": 95.4}]
+        low_disk = [{"path": "/", "total_gb": 65.0, "used_gb": 62.0, "free_gb": 3.0, "used_pct": 95.4}]
+        recovered_disk = [{"path": "/", "total_gb": 65.0, "used_gb": 45.0, "free_gb": 20.0, "used_pct": 69.2}]
 
         with (
-            patch("discovery.monitor._disk_stats", return_value=(fake_disks, 18.0)),
+            patch("discovery.monitor._disk_stats", side_effect=[(low_disk, 25.0), (recovered_disk, 8.0)]),
             patch("discovery.monitor._ram_stats", return_value={"total_mb": 32000, "available_mb": 20000, "used_pct": 37.5}),
             patch("discovery.monitor._gpu_stats", return_value=[]),
+            patch("discovery.monitor.cleanup_disk", return_value=[{"action": "evict_old_hf_model_cache", "path": "/hf/old", "freed_gb": 17.0}]),
         ):
-            with CampaignMonitor(
+            mon = CampaignMonitor(
                 self.root,
                 gpu_ids=[],
-                settings={"enabled": True, "interval_seconds": 60, "auto_pause_on_critical_disk": True},
+                settings={"enabled": True, "interval_seconds": 60, "auto_cleanup_disk": True, "auto_pause_on_critical_disk": True},
                 on_critical_disk=paused_snapshots.append,
                 stream=buf,
-            ):
-                deadline = time.time() + 3.0
-                while not (self.root / "health" / "latest.json").exists() and time.time() < deadline:
-                    time.sleep(0.05)
+            )
+            snap = mon.check_once()
 
-        self.assertTrue((self.root / "health" / "latest.json").is_file())
-        self.assertTrue((self.root / "health" / "history.jsonl").is_file())
-        self.assertGreaterEqual(len(paused_snapshots), 1)
+        self.assertEqual(snap["status"], "OK")
+        self.assertEqual(len(paused_snapshots), 0)
+        self.assertIn("AUTO-REMEDIATE", buf.getvalue())
+
+    def test_campaign_monitor_pauses_only_as_last_resort_when_disk_stays_critical(self):
+        paused_snapshots = []
+        buf = io.StringIO()
+        low_disk = [{"path": "/", "total_gb": 65.0, "used_gb": 62.0, "free_gb": 3.0, "used_pct": 95.4}]
+
+        with (
+            patch("discovery.monitor._disk_stats", return_value=(low_disk, 18.0)),
+            patch("discovery.monitor._ram_stats", return_value={"total_mb": 32000, "available_mb": 20000, "used_pct": 37.5}),
+            patch("discovery.monitor._gpu_stats", return_value=[]),
+            patch("discovery.monitor.cleanup_disk", return_value=[]),
+        ):
+            mon = CampaignMonitor(
+                self.root,
+                gpu_ids=[],
+                settings={"enabled": True, "interval_seconds": 60, "auto_cleanup_disk": True, "auto_pause_on_critical_disk": True},
+                on_critical_disk=paused_snapshots.append,
+                stream=buf,
+            )
+            snap = mon.check_once()
+
+        self.assertEqual(snap["status"], "CRITICAL")
+        self.assertEqual(len(paused_snapshots), 1)
         self.assertIn("DISK_CRITICAL", buf.getvalue())
 
     def test_cli_monitor_outputs_json_and_fails_on_critical_when_requested(self):
@@ -105,7 +192,8 @@ class MonitorTest(unittest.TestCase):
             "  executor: {provider: mock, model: mock}\n"
             "  code_auditor: {provider: mock, model: mock}\n"
             "  scientific_supervisor: {provider: mock, model: mock}\n"
-            "execution:\n  gpu_ids: []\n",
+            "execution:\n  gpu_ids: []\n"
+            "monitoring:\n  auto_cleanup_disk: false\n",
             encoding="utf-8",
         )
         fake_disks = [{"path": "/", "total_gb": 65.0, "used_gb": 63.0, "free_gb": 2.0, "used_pct": 96.9}]

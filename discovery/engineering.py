@@ -17,6 +17,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 from .execution import BudgetExceeded
+from .monitor import cleanup_disk, diagnose_job_failure
 
 
 class EngineeringBlocked(RuntimeError):
@@ -297,7 +298,9 @@ class _Preparation:
         self.before_step = before_step
         self.config = config.get("performance", {})
         self.audit = config.get("code_audit", {})
+        self.monitoring = config.get("monitoring", {})
         self.runner_config = config.get("execution", {})
+        self.root = Path(root)
         self.gpus = self.job.get("gpu_ids", self.runner_config.get("gpu_ids", []))
         self.kernel_policy = config.get("models", {})
         self.folder.mkdir(parents=True, exist_ok=True)
@@ -431,7 +434,17 @@ class _Preparation:
                 f"{label}-{stage}-{index}", bundle, source, recipe, category="checks",
             )
             if result.get("status") != "succeeded" or (result.get("metrics") or {}).get("passed") is not True:
-                failures.append({"recipe": recipe, "result": result})
+                entry = {"recipe": recipe, "result": result}
+                diagnosis = diagnose_job_failure(result.get("job_dir"))
+                if diagnosis is not None:
+                    entry["diagnosis"] = diagnosis
+                    if diagnosis["kind"] == "disk_full" and self.monitoring.get("auto_cleanup_disk", True):
+                        entry["disk_cleanup_actions"] = cleanup_disk(
+                            self.root,
+                            runner_status=self.runner.status(),
+                            target_free_gb=float(self.monitoring.get("target_free_disk_gb", 12)),
+                        )
+                failures.append(entry)
         return failures
 
     def _benchmark(self, label, bundle, source):

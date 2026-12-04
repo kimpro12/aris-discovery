@@ -51,7 +51,7 @@ def load(path):
                 if value != "adaptive" and (type(value) is not int or not 1 <= value <= 5):
                     raise ValueError("code_audit.auditor_count must be adaptive or 1 through 5")
             elif type(example) in (int, float):
-                zero_allowed = key.startswith(("max_total", "max_hypothesis", "max_round_gpu", "equivalence_", "min_free_disk"))
+                zero_allowed = key.startswith(("max_total", "max_hypothesis", "max_round_gpu", "equivalence_", "min_free_disk", "target_free_disk"))
                 number(value, field, lower=0 if zero_allowed else 1, integer=type(example) is int)
             elif type(value) is not type(example):
                 raise ValueError(f"{field} must be {type(example).__name__}")

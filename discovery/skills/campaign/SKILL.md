@@ -16,19 +16,27 @@ Use paired evidence and essential controls to interpret pilots. Increase
 seeds, model count or dataset count when resolving an uncertainty could
 materially change the conclusion. Keep optional work in the backlog.
 
-## Mandatory 20-Minute Health Monitoring
+## Mandatory 20-Minute Health Monitoring & Auto-Remediation
 
 While a live campaign is running, always monitor host and GPU health roughly
 every 20 minutes (`monitoring.interval_seconds: 1200` runs automatically inside
 `research run` and writes `.research/health/latest.json` and `history.jsonl`, or
-run `research monitor` / `research monitor --watch` in a companion `tmux` pane):
+run `research monitor` / `research monitor --watch` in a companion `tmux` pane).
+**Prefer automatic remediation over stopping the campaign; only pause/stop as a
+last resort when disk remains critically full after cleanup:**
 
-- Check **disk usage** (`df -h`, HuggingFace cache size) and clear unused cached
-  models or stale artifacts before free space drops below `min_free_disk_gb`.
-- Check **GPU VRAM, utilization, and host RAM** (`nvidia-smi`, `research monitor`)
-  for `VRAM_HIGH`, `RAM_HIGH`, or `JOB_STALLED` (0% GPU util with stale logs).
-- Check job logs for **OOM / ENOSPC** (`CUDA out of memory`, `SIGKILL`/`137`,
-  `No space left on device`) and intervene promptly (adjust batch size/precision,
-  cancel hung jobs via `research stop --job ID`, or free disk and `research resume`).
+- **Disk pressure (`auto_cleanup_disk: true`)**: Automatically reclaim disposable
+  caches first (`pip`/`uv` caches, stale `/tmp/discovery-agy-*`, checkpoints of
+  already-succeeded jobs, and oldest unused HuggingFace Hub models `models--*`
+  until `target_free_disk_gb` is restored) without touching durable state,
+  results, or failed-job resume checkpoints. Only pause if free space stays
+  below `min_free_disk_gb` after cleanup.
+- **OOM recovery (`cuda_oom` / `host_oom`)**: Never abort the campaign on an OOM.
+  The harness automatically diagnoses OOM logs (`diagnose_job_failure`) and feeds
+  concrete memory-reduction instructions (reduce `batch_size`, use `bf16`/8-bit,
+  `torch.inference_mode()`, `gc.collect()` + `torch.cuda.empty_cache()`, smaller
+  model) into `repair` and `supervise` so the next attempt self-heals.
+- **Stalled jobs**: Check `nvidia-smi` and `research monitor`; cancel only a
+  truly hung job via `research stop --job ID` rather than stopping the campaign.
 
 Generate the research package with `research report`.
