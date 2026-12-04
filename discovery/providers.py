@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -148,10 +149,29 @@ def _object(text: str, source: str) -> dict:
     def reject_constant(value: str):
         raise ValueError(f"Invalid JSON number {value}")
 
+    def parse(candidate: str):
+        return json.loads(candidate, parse_constant=reject_constant)
+
     try:
-        result = json.loads(text, parse_constant=reject_constant)
+        result = parse(text)
     except (json.JSONDecodeError, TypeError, ValueError) as exc:
-        raise ProviderError(f"{source} returned invalid JSON.") from exc
+        result = None
+        if isinstance(text, str):
+            candidates = []
+            fenced = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.S)
+            if fenced:
+                candidates.append(fenced.group(1).strip())
+            first, last = text.find("{"), text.rfind("}")
+            if first != -1 and last > first:
+                candidates.append(text[first:last + 1])
+            for candidate in candidates:
+                try:
+                    result = parse(candidate)
+                    break
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    continue
+        if result is None:
+            raise ProviderError(f"{source} returned invalid JSON.") from exc
     if not isinstance(result, dict):
         raise ProviderError(f"{source} must return a JSON object.")
     return result
@@ -232,7 +252,7 @@ class Provider:
         return result
 
 
-def _antigravity(settings: dict, role: str, prompt: str) -> dict:
+def _antigravity_once(settings: dict, role: str, prompt: str) -> dict:
     timeout = int(settings.get("timeout_seconds", 900))
     agent_name = f"discovery-{role.replace('_', '-')}"
     # A single-turn streaming call avoids argv size limits for source and raw evidence.
@@ -273,9 +293,11 @@ def _antigravity(settings: dict, role: str, prompt: str) -> dict:
         except subprocess.TimeoutExpired as exc:
             raise ProviderError("Antigravity CLI exceeded the provider timeout.") from exc
     if process.returncode:
+        stderr_hint = (process.stderr or "").strip()[:300]
+        detail = f" ({stderr_hint})" if stderr_hint else ""
         raise ProviderError(
             f"Antigravity exited with code {process.returncode}. Verify agy authentication, "
-            f"native agent support, and availability of {settings['model']} with agy models."
+            f"native agent support, and availability of {settings['model']} with agy models.{detail}"
         )
     outputs = [_object(line, "Antigravity event") for line in process.stdout.splitlines() if line.strip()]
     results = [event.get("result") for event in outputs if event.get("event") == "result"]
@@ -288,6 +310,26 @@ def _antigravity(settings: dict, role: str, prompt: str) -> dict:
     if reported_model is not None and reported_model != settings["model"]:
         raise ProviderError(f"Antigravity reported an unexpected model for {settings['model']}.")
     return _object(result.get("response"), "Antigravity reply")
+
+
+def _antigravity(settings: dict, role: str, prompt: str) -> dict:
+    retries = max(0, int(settings.get("max_retries", 2)))
+    delay = max(0.0, float(settings.get("retry_delay_seconds", 2.0)))
+    last_error: ProviderError | None = None
+    for attempt in range(retries + 1):
+        try:
+            return _antigravity_once(settings, role, prompt)
+        except ProviderError as exc:
+            last_error = exc
+            msg = str(exc).lower()
+            non_retryable = any(token in msg for token in (
+                "cli is missing", "unexpected model", "authentication required", "please sign in",
+            ))
+            if non_retryable or attempt >= retries:
+                raise
+            if delay > 0:
+                time.sleep(delay * (attempt + 1))
+    raise last_error  # pragma: no cover
 
 
 def _openai(settings: dict, instructions: str, payload: dict) -> dict:

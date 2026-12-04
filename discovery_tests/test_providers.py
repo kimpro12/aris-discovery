@@ -81,6 +81,22 @@ class ProvidersTest(unittest.TestCase):
             with self.assertRaisesRegex(ProviderError, "gemini-4-neon-high"):
                 Provider(models, self.root).ask("researcher", "extract", {"papers": []})
 
+    def test_antigravity_unwraps_fenced_json_and_retries_transient_invalid_json(self):
+        models = {"researcher": {"provider": "antigravity", "model": "gemini-4-neon-high", "retry_delay_seconds": 0}}
+        bad = json.dumps({"event": "result", "result": {"status": "SUCCESS", "num_turns": 1, "response": "not json"}})
+        fenced = json.dumps({"event": "result", "result": {
+            "status": "SUCCESS", "num_turns": 1,
+            "response": 'Here is the JSON:\n```json\n{"findings": []}\n```',
+        }})
+        replies = [
+            subprocess.CompletedProcess(args=["agy"], returncode=0, stdout=bad, stderr=""),
+            subprocess.CompletedProcess(args=["agy"], returncode=0, stdout=fenced, stderr=""),
+        ]
+        with patch("discovery.providers.subprocess.run", side_effect=replies) as mocked:
+            out = Provider(models, self.root).ask("researcher", "extract", {"papers": []})
+        self.assertEqual(out, {"findings": []})
+        self.assertEqual(mocked.call_count, 2)
+
     def test_openai_responses_routes_exact_model_without_storing(self):
         models = {ROLE: {"provider": "openai", "model": "gpt-6.2-sol"}}
         envelope = {
