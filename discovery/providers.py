@@ -47,7 +47,10 @@ EXPERIMENT_FIELDS = (
     "datasets, expected_outcomes, decision_rules, estimated_gpu_hours (number), "
     "why_this_experiment_is_worth_running, conditions_for_expanding_the_experiment. Include "
     "rigor (exploration, investigation, confirmation) when known. Set deterministic in "
-    "minimum_viable_configuration when applicable. Set use_gpu false there for CPU-only work, "
+    "minimum_viable_configuration ONLY to true if the whole experiment has zero seed "
+    "variance and num_seeds is 1 (if num_seeds > 1 varies data/bag/demo seeds, set "
+    "deterministic to false, or omit it; deterministic=true with num_seeds>1 is rejected "
+    "unless investigate_nondeterminism=true). Set use_gpu false there for CPU-only work, "
     "and provide dataset_selection_justification "
     "if the experiment uses multiple datasets."
 )

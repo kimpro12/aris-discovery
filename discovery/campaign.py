@@ -110,17 +110,37 @@ class Campaign:
         settings = self.config["hypotheses"]
         graph = state["knowledge"]["graph"]
         if not state["hypotheses"]:
-            answer = self._ask("researcher", "hypotheses", {
+            base_payload = {
                 "count": settings["initial_candidates"], "knowledge": graph,
                 "policy": "Generate diverse falsifiable questions about scientific phenomena. Supply "
                           "a full pilot experiment spec for each. Start with one representative seed "
-                          "where suitable. Set numeric success/kill criteria as {metric,operator,threshold}.",
-            })
-            hypotheses = validate_hypotheses(answer, settings["initial_candidates"])
-            for hypothesis in hypotheses:
-                pilot = dict(hypothesis["pilot"])
-                pilot.setdefault("hypothesis_id", hypothesis["id"])
-                hypothesis["pilot"] = validate_experiment(pilot, {hypothesis["id"]})
+                          "where suitable. Set numeric success/kill criteria as {metric,operator,threshold}. "
+                          "If num_seeds > 1 (e.g. varying demo/bag sampling seeds), set deterministic to false "
+                          "in minimum_viable_configuration; only set deterministic: true when num_seeds == 1.",
+            }
+            max_attempts = 1 if state.get("mock") else 3
+            last_exc = None
+            hypotheses = None
+            for attempt in range(max_attempts):
+                req_payload = dict(base_payload)
+                if last_exc is not None:
+                    req_payload["previous_validation_error"] = (
+                        f"Your previous response failed schema validation: {last_exc}. "
+                        "Fix this across every hypothesis/pilot and return valid JSON."
+                    )
+                try:
+                    answer = self._ask("researcher", "hypotheses", req_payload)
+                    parsed = validate_hypotheses(answer, settings["initial_candidates"])
+                    for hypothesis in parsed:
+                        pilot = dict(hypothesis["pilot"])
+                        pilot.setdefault("hypothesis_id", hypothesis["id"])
+                        hypothesis["pilot"] = validate_experiment(pilot, {hypothesis["id"]})
+                    hypotheses = parsed
+                    break
+                except ValueError as exc:
+                    last_exc = exc
+                    if attempt + 1 >= max_attempts:
+                        raise
             state["hypotheses"] = hypotheses
             self.save(state)
         hypotheses = state["hypotheses"]
