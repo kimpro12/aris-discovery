@@ -85,6 +85,15 @@ class MonitorTest(unittest.TestCase):
         diag2 = diagnose_job_failure(job_dir2)
         self.assertEqual(diag2["kind"], "disk_full")
 
+        gated_dir = self.root / "execution" / "jobs" / "pilot-000-003"
+        gated_dir.mkdir(parents=True)
+        (gated_dir / "output.log").write_text(
+            "OSError: You are trying to access a gated repo.\n401 Client Error.\n",
+            encoding="utf-8",
+        )
+        diag3 = diagnose_job_failure(gated_dir)
+        self.assertEqual(diag3["kind"], "gated_repo")
+
     def test_cleanup_disk_evicts_old_hf_and_succeeded_ckpt_but_preserves_failed_ckpt_and_active_model(self):
         hf_hub = self.root / "hf_home" / "hub"
         old_model = hf_hub / "models--org--old-model"

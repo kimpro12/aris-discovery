@@ -17,7 +17,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 from .execution import BudgetExceeded
-from .monitor import cleanup_disk, diagnose_job_failure
+from .monitor import cleanup_disk, diagnose_job_failure, job_log_tail
 from .providers import ProviderError
 
 
@@ -439,12 +439,20 @@ class _Preparation:
                 diagnosis = diagnose_job_failure(result.get("job_dir"))
                 if diagnosis is not None:
                     entry["diagnosis"] = diagnosis
+                    if diagnosis["kind"] == "gated_repo":
+                        raise EngineeringBlocked(
+                            f"Gated model repository requires authentication (HF_TOKEN): {diagnosis['pattern']}"
+                        )
                     if diagnosis["kind"] == "disk_full" and self.monitoring.get("auto_cleanup_disk", True):
                         entry["disk_cleanup_actions"] = cleanup_disk(
                             self.root,
                             runner_status=self.runner.status(),
                             target_free_gb=float(self.monitoring.get("target_free_disk_gb", 12)),
                         )
+                elif not (result.get("metrics") or {}).get("error"):
+                    tail = job_log_tail(result.get("job_dir"))
+                    if tail:
+                        entry["log_tail"] = tail
                 failures.append(entry)
         return failures
 

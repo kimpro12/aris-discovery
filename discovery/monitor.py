@@ -34,6 +34,12 @@ DISK_FULL_PATTERNS = (
     re.compile(r"\bENOSPC\b"),
     re.compile(r"Errno 28\b"),
 )
+GATED_REPO_PATTERNS = (
+    re.compile(r"trying to access a gated repo", re.IGNORECASE),
+    re.compile(r"Access to model .+ is restricted", re.IGNORECASE),
+    re.compile(r"\bGatedRepoError\b"),
+    re.compile(r"Cannot access gated repo", re.IGNORECASE),
+)
 _LOG_TAIL_BYTES = 65536
 
 
@@ -182,8 +188,23 @@ def _read_tail(path: Path, max_bytes: int = _LOG_TAIL_BYTES) -> str:
         return ""
 
 
+def job_log_tail(job_dir: Path | str | None, max_lines: int = 30, max_chars: int = 2500) -> str:
+    """Return a concise tail of output.log/worker.log for failed jobs so repair is never blind."""
+    if not job_dir:
+        return ""
+    base = Path(job_dir)
+    if not base.is_dir():
+        return ""
+    for log_name in ("output.log", "worker.log"):
+        tail = _read_tail(base / log_name)
+        if tail.strip():
+            lines = tail.splitlines()[-max_lines:]
+            return "\n".join(lines)[-max_chars:]
+    return ""
+
+
 def diagnose_job_failure(job_dir: Path | str | None) -> dict | None:
-    """Classify OOM or disk-full failures from job logs and return actionable remediation hints."""
+    """Classify gated-repo, OOM, or disk-full failures from job logs and return actionable remediation hints."""
     if not job_dir:
         return None
     base = Path(job_dir)
@@ -194,6 +215,18 @@ def diagnose_job_failure(job_dir: Path | str | None) -> dict | None:
         if not tail:
             continue
         excerpt = "\n".join(tail.splitlines()[-15:])[-1500:]
+        for pat in GATED_REPO_PATTERNS:
+            m = pat.search(tail)
+            if m:
+                return {
+                    "kind": "gated_repo",
+                    "log": log_name,
+                    "pattern": m.group(0),
+                    "log_excerpt": excerpt,
+                    "remediation": [
+                        "Set HF_TOKEN with approved access to this gated HuggingFace repository before rerunning.",
+                    ],
+                }
         for pat in DISK_FULL_PATTERNS:
             m = pat.search(tail)
             if m:
