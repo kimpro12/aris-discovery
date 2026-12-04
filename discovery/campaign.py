@@ -11,6 +11,7 @@ from pathlib import Path
 from .engineering import EngineeringBlocked, detect_hardware, prepare
 from .execution import BudgetExceeded, ExecutionError, Runner
 from .knowledge import notes_snapshot, retrieve, synthesize
+from .monitor import CampaignMonitor
 from .providers import Provider
 from .science import (TERMINAL_DECISIONS, pilot_decision, shortlist, validate_experiment,
                       validate_hypotheses, validate_screen, validate_supervision)
@@ -61,7 +62,7 @@ class Campaign:
     def _pinned(self, state):
         # Operational limits and checkpoint mode can be adjusted to resume a run.
         config = self.config
-        pinned = {key: val for key, val in config.items() if key not in {"execution", "research_loop", "output"}}
+        pinned = {key: val for key, val in config.items() if key not in {"execution", "research_loop", "monitoring", "output"}}
         pinned["backend"] = config["execution"]["backend"]
         pinned["gpu_ids"] = config["execution"]["gpu_ids"]
         pinned["timeouts"] = {key: config["execution"][key] for key in
@@ -375,8 +376,24 @@ class Campaign:
                     for record in state["rounds"][-1:]:
                         record["results"] = [j for j in record["results"] if j["status"] != "budget_blocked"]
             self.save(state)
-            for phase, stage in (("knowledge", self._knowledge), ("hypotheses", self._hypotheses),
-                                 ("pilot", self._pilots), ("research", self._rounds)):
-                if state["phase"] == phase:
-                    stage(state)
+            monitor_cfg = dict(self.config.get("monitoring", {}))
+            if state.get("mock"):
+                monitor_cfg["enabled"] = False
+
+            def _pause_on_disk(snapshot):
+                reasons = [a["message"] for a in snapshot.get("alerts", [])
+                           if a["code"] in {"DISK_CRITICAL", "DISK_FULL_ERROR"}]
+                self.controls(paused=True, pause_reason="; ".join(reasons) or "Critical disk usage detected")
+
+            with CampaignMonitor(
+                self.root,
+                gpu_ids=self.config["execution"]["gpu_ids"],
+                settings=monitor_cfg,
+                runner=self.runner,
+                on_critical_disk=_pause_on_disk,
+            ):
+                for phase, stage in (("knowledge", self._knowledge), ("hypotheses", self._hypotheses),
+                                     ("pilot", self._pilots), ("research", self._rounds)):
+                    if state["phase"] == phase:
+                        stage(state)
             return state

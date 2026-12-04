@@ -5,15 +5,17 @@ import json
 import os
 import shutil
 import sys
+import time
 from importlib.resources import files
 from pathlib import Path
 
 from .campaign import Campaign, CampaignPaused
 from .config import load
 from .engineering import detect_hardware
+from .monitor import collect_health, format_health_summary, record_health
 from .providers import ProviderPending
 from .report import report
-from .state import atomic_write, ownership
+from .state import atomic_write, ownership, read
 
 
 def _parser():
@@ -25,6 +27,10 @@ def _parser():
     init.add_argument("--mock", action="store_true", help="Use CPU-only deterministic fixtures")
     for name in ("doctor", "validate", "run", "status", "approve", "pause", "resume", "report"):
         commands.add_parser(name)
+    monitor = commands.add_parser("monitor", help="Check disk, RAM, GPU VRAM, OOM logs, and stalled jobs")
+    monitor.add_argument("--watch", action="store_true", help="Continuously check on the configured interval (default 20 min)")
+    monitor.add_argument("--interval", type=int, help="Override watch interval in seconds")
+    monitor.add_argument("--fail-on-critical", action="store_true", help="Exit nonzero when status is CRITICAL")
     stop = commands.add_parser("stop", help="Stop the campaign and cancel its active jobs")
     stop.add_argument("--job", help="Cancel only this owned job")
     return parser
@@ -88,7 +94,32 @@ def _handle(args):
         _json({"phase": state["phase"], "stop_reason": state["stop_reason"],
                "hypotheses": len(state["hypotheses"]), "pilot_results": len(state["pilot_results"]),
                "rounds": len(state["rounds"]), "controls": campaign.controls(),
+               "health": read(campaign.root / "health" / "latest.json"),
                "execution": campaign.runner.status()})
+    elif command == "monitor":
+        settings = dict(config.get("monitoring", {}))
+        interval = args.interval or settings.get("interval_seconds", 1200)
+        if args.watch:
+            while True:
+                snapshot = collect_health(
+                    campaign.root,
+                    gpu_ids=config["execution"]["gpu_ids"],
+                    settings=settings,
+                    runner_status=campaign.runner.status(),
+                )
+                record_health(campaign.root, snapshot)
+                print(format_health_summary(snapshot), flush=True)
+                time.sleep(max(1, int(interval)))
+        snapshot = collect_health(
+            campaign.root,
+            gpu_ids=config["execution"]["gpu_ids"],
+            settings=settings,
+            runner_status=campaign.runner.status(),
+        )
+        record_health(campaign.root, snapshot)
+        _json(snapshot)
+        if args.fail_on_critical and snapshot["status"] == "CRITICAL":
+            return 2
     elif command == "approve":
         with ownership(campaign.root):
             state = campaign.state()

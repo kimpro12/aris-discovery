@@ -101,7 +101,7 @@ class ProvidersTest(unittest.TestCase):
             self.assertEqual(json.loads(body["input"]), {"evidence": []})
             return io.BytesIO(json.dumps(envelope).encode())
 
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-only"}), patch(
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-only", "OPENAI_BASE_URL": ""}), patch(
             "discovery.providers.urllib.request.urlopen", side_effect=fake_urlopen
         ):
             provider = Provider(models, self.root)
@@ -109,6 +109,24 @@ class ProvidersTest(unittest.TestCase):
             envelope["model"] = "unrequested-model"
             with self.assertRaisesRegex(ProviderError, "did not report model"):
                 provider.ask(ROLE, "supervise", {"evidence": []})
+
+    def test_openai_responses_supports_custom_base_url(self):
+        models = {ROLE: {"provider": "openai", "model": "gpt-6.2-sol", "base_url": "https://proxy.example/v1/"}}
+        envelope = {
+            "status": "completed", "model": "gpt-6.2-sol",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": '{"ok":true}'}]}],
+        }
+        seen = []
+
+        def fake_urlopen(request, **_):
+            seen.append(request.full_url)
+            return io.BytesIO(json.dumps(envelope).encode())
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-only"}), patch(
+            "discovery.providers.urllib.request.urlopen", side_effect=fake_urlopen
+        ):
+            self.assertEqual(Provider(models, self.root).ask(ROLE, "supervise", {"evidence": []}), {"ok": True})
+        self.assertEqual(seen, ["https://proxy.example/v1/responses"])
 
     def test_mock_supervisor_uses_evidence_to_plan_single_seed_confirmation(self):
         provider = Provider({ROLE: {"provider": "mock", "model": "mock"}}, self.root)

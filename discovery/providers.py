@@ -304,10 +304,15 @@ def _openai(settings: dict, instructions: str, payload: dict) -> dict:
         "text": {"format": {"type": "json_object"}},
         "reasoning": {"effort": settings.get("effort", "medium")},
     }
+    base_url = (settings.get("base_url") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
     request = urllib.request.Request(
-        "https://api.openai.com/v1/responses",
+        f"{base_url}/responses",
         data=_json(body).encode(),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "aris-discovery/1.0",
+        },
         method="POST",
     )
     try:

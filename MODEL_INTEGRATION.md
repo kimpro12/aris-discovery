@@ -26,6 +26,7 @@ models:
   scientific_supervisor:
     provider: openai
     model: gpt-6.2-sol
+    base_url: https://api.openai.com/v1  # optional; or set OPENAI_BASE_URL
     effort: medium
     timeout_seconds: 900
 ```

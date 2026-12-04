@@ -48,5 +48,15 @@ execution:
   max_round_gpu_hours: 8
   default_timeout_seconds: 900
   max_job_timeout_seconds: 14400
+monitoring:
+  enabled: true
+  interval_seconds: 1200
+  disk_warn_pct: 85
+  disk_critical_pct: 92
+  min_free_disk_gb: 5
+  ram_warn_pct: 90
+  vram_warn_pct: 95
+  stall_minutes: 20
+  auto_pause_on_critical_disk: true
 output:
   directory: research_output

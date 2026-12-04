@@ -15,6 +15,7 @@ so changing free VRAM or elapsed time cannot invalidate a pending request.
 | `campaign.py` | Study design, screening, experiment orchestration, round decisions, checkpoints, branching and stopping |
 | `engineering.py` | Frozen source bundles, fresh parallel reviews, bounded repair, correctness and sanity jobs, measured equivalence |
 | `execution.py` | SQLite reservations, persistent job ownership, Linux process supervision, checkpoint and cancellation |
+| `monitor.py` | Periodic (default 20-minute) disk, RAM, GPU VRAM/util, OOM/ENOSPC log scanning, stalled-job alerts, and auto-pause on critical disk |
 | `report.py` | Publish a snapshot of scientific findings, raw results, code, benchmarks, logs and provenance |
 
 The runner reserves the worst-case GPU time before executing each recipe.

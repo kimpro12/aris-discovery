@@ -51,7 +51,7 @@ def load(path):
                 if value != "adaptive" and (type(value) is not int or not 1 <= value <= 5):
                     raise ValueError("code_audit.auditor_count must be adaptive or 1 through 5")
             elif type(example) in (int, float):
-                zero_allowed = key.startswith(("max_total", "max_hypothesis", "max_round_gpu", "equivalence_"))
+                zero_allowed = key.startswith(("max_total", "max_hypothesis", "max_round_gpu", "equivalence_", "min_free_disk"))
                 number(value, field, lower=0 if zero_allowed else 1, integer=type(example) is int)
             elif type(value) is not type(example):
                 raise ValueError(f"{field} must be {type(example).__name__}")
@@ -68,6 +68,11 @@ def load(path):
         raise ValueError("human_checkpoint must be after_each_round or never")
     if config["input"]["synthesis_fan_in"] < 2 or config["input"]["chunk_chars"] < 256:
         raise ValueError("synthesis_fan_in must be >= 2 and chunk_chars >= 256")
+    mon = config["monitoring"]
+    if not (1 <= mon["disk_warn_pct"] <= mon["disk_critical_pct"] <= 100):
+        raise ValueError("Require 1 <= monitoring.disk_warn_pct <= monitoring.disk_critical_pct <= 100")
+    if not (1 <= mon["ram_warn_pct"] <= 100 and 1 <= mon["vram_warn_pct"] <= 100):
+        raise ValueError("monitoring.ram_warn_pct and monitoring.vram_warn_pct must be between 1 and 100")
     h = config["hypotheses"]
     if not 1 <= h["primary_research_directions"] <= h["pilot_candidates"] <= h["initial_candidates"]:
         raise ValueError("Require 1 <= primary_research_directions <= pilot_candidates <= initial_candidates")

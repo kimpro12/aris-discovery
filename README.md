@@ -38,6 +38,10 @@ campaigns. Paths declared in the config are relative to the config file.
 `research resume` continues a paused campaign or reads a supplied manual
 response. `research stop --job ID` cancels one running job.
 `research stop` emergency-stops all jobs owned by the campaign.
+`research monitor` checks disk, RAM, GPU VRAM/utilization, OOM/ENOSPC job logs,
+and stalled jobs (add `--watch` for a continuous 20-minute monitor loop; live
+`research run` also runs this check automatically every 20 minutes by default
+and auto-pauses if disk reaches critical usage).
 `research report` refreshes the output from the durable state.
 
 The upstream ARIS docs and skills follow. The upstream code is licensed under
