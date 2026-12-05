@@ -40,7 +40,7 @@ _SEVERITIES = _BLOCKERS | {"MEDIUM", "LOW", "INFO"}
 _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _HF_REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _NON_HF_PREFIXES = frozenset({"sklearn", "scipy", "torch", "torchvision", "numpy", "xgboost", "lightgbm", "catboost", "statsmodels"})
-UNPINNED_CODE_AUDIT_KEYS = frozenset({"auditor_count", "pilot_auditor_count", "skip_redundant_release_audit", "checks_before_audit", "max_high_blocking_cycles"})
+UNPINNED_CODE_AUDIT_KEYS = frozenset({"auditor_count", "pilot_auditor_count", "skip_redundant_release_audit", "checks_before_audit", "max_high_blocking_cycles", "max_audit_cycles"})
 _MODEL_TIER_SUFFIX = re.compile(r"-(?:low|medium|high|xhigh)\Z")
 
 
