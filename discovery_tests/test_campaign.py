@@ -107,6 +107,7 @@ class CampaignTests(unittest.TestCase):
 
         cfg2 = copy.deepcopy(self.config)
         cfg2["code_audit"]["skip_redundant_release_audit"] = False
+        cfg2["code_audit"]["checks_before_audit"] = False
         cfg2["code_audit"]["pilot_auditor_count"] = 3
         cfg2["performance"]["optimize_pilots"] = True
         cfg2["performance"]["min_estimated_gpu_hours_for_optimization"] = 0.0

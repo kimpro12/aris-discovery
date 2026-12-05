@@ -40,7 +40,7 @@ _SEVERITIES = _BLOCKERS | {"MEDIUM", "LOW", "INFO"}
 _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _HF_REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _NON_HF_PREFIXES = frozenset({"sklearn", "scipy", "torch", "torchvision", "numpy", "xgboost", "lightgbm", "catboost", "statsmodels"})
-UNPINNED_CODE_AUDIT_KEYS = frozenset({"pilot_auditor_count", "skip_redundant_release_audit"})
+UNPINNED_CODE_AUDIT_KEYS = frozenset({"pilot_auditor_count", "skip_redundant_release_audit", "checks_before_audit"})
 UNPINNED_PERFORMANCE_KEYS = frozenset({"optimize_pilots", "min_estimated_gpu_hours_for_optimization", "precheck_hf_access"})
 _EXECUTION_CONTRACT = {
     "python": "Executable entry points and arguments only, no shell recipes.",
@@ -575,19 +575,31 @@ class _Preparation:
         cycles = self.audit.get("max_audit_cycles", 10)
         if type(cycles) is not int or not 1 <= cycles <= 99:
             raise EngineeringBlocked("Set code_audit.max_audit_cycles to an integer from 1 to 99")
+        checks_first = bool(self.audit.get("checks_before_audit", False))
         task, details = "implement", {}
         for cycle in range(1, cycles + 1):
             label = f"reference-{cycle:02d}"
             bundle, source = self._build(label, task, details)
-            preliminary = self._audits(label, bundle, "preflight")
-            blockers = [finding for finding in preliminary if finding["severity"] in _BLOCKERS]
-            if blockers:
-                task, details = "repair", {"bundle": bundle, "blocking_findings": blockers}
-                continue
-            failures = self._checks(label, bundle, source, "preflight")
-            if failures:
-                task, details = "repair", {"bundle": bundle, "failed_checks": failures}
-                continue
+            if checks_first:
+                failures = self._checks(label, bundle, source, "preflight")
+                if failures:
+                    task, details = "repair", {"bundle": bundle, "failed_checks": failures}
+                    continue
+                preliminary = self._audits(label, bundle, "preflight")
+                blockers = [finding for finding in preliminary if finding["severity"] in _BLOCKERS]
+                if blockers:
+                    task, details = "repair", {"bundle": bundle, "blocking_findings": blockers}
+                    continue
+            else:
+                preliminary = self._audits(label, bundle, "preflight")
+                blockers = [finding for finding in preliminary if finding["severity"] in _BLOCKERS]
+                if blockers:
+                    task, details = "repair", {"bundle": bundle, "blocking_findings": blockers}
+                    continue
+                failures = self._checks(label, bundle, source, "preflight")
+                if failures:
+                    task, details = "repair", {"bundle": bundle, "failed_checks": failures}
+                    continue
             # Skip duplicate release audit on identical unmodified source when configured.
             if not self.audit.get("skip_redundant_release_audit", False):
                 final = self._audits(label, bundle, "release")
@@ -638,9 +650,11 @@ class _Preparation:
             return label, reference, reference_source, {
                 **verdict, "reason": "Candidate changed the benchmark/equivalence contract",
             }
-        preliminary = self._audits(candidate_label, candidate, "preflight")
-        if any(finding["severity"] in _BLOCKERS for finding in preliminary):
-            return label, reference, reference_source, {**verdict, "reason": "Optimization audit reported blockers"}
+        checks_first = bool(self.audit.get("checks_before_audit", False))
+        if not checks_first:
+            preliminary = self._audits(candidate_label, candidate, "preflight")
+            if any(finding["severity"] in _BLOCKERS for finding in preliminary):
+                return label, reference, reference_source, {**verdict, "reason": "Optimization audit reported blockers"}
         source = source_or_reason
         failures = self._checks(candidate_label, candidate, source, "preflight")
         if failures:
@@ -670,6 +684,11 @@ class _Preparation:
             return label, reference, reference_source, {**verdict, "reason": "Scientific outputs diverged from the reference"}
         if speedup < self.config.get("min_speedup", 1.05):
             return label, reference, reference_source, {**verdict, "reason": "Measured speedup fell below configured threshold"}
+        if checks_first:
+            # Audit only after candidate passes checks, equivalence, and speedup threshold.
+            preliminary = self._audits(candidate_label, candidate, "preflight")
+            if any(finding["severity"] in _BLOCKERS for finding in preliminary):
+                return label, reference, reference_source, {**verdict, "reason": "Optimization audit reported blockers"}
         if not self.audit.get("skip_redundant_release_audit", False):
             final = self._audits(candidate_label, candidate, "release")
             if any(finding["severity"] in _BLOCKERS for finding in final):

@@ -25,6 +25,7 @@ code_audit:
   auditor_count: adaptive
   pilot_auditor_count: 2
   skip_redundant_release_audit: true
+  checks_before_audit: true
   max_audit_cycles: 10
 performance:
   enabled: true

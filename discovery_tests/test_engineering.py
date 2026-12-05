@@ -300,3 +300,41 @@ def test_extract_hf_repo_ids_filters_non_hf_names():
         "plain_mlp_baseline",
     ])
     assert ids == ["Qwen/Qwen2.5-7B-Instruct", "meta-llama/Llama-3.1-8B-Instruct"]
+
+
+def test_checks_before_audit_skips_auditing_failing_reference(tmp_path, experiment):
+    job, config = experiment
+    config["code_audit"].update(checks_before_audit=True, skip_redundant_release_audit=True)
+
+    class FailFirstSanity(StubRunner):
+        def run(self, job, source):
+            result = super().run(job, source)
+            if job["args"] == ["--sanity"] and source.parent.name == "reference-01":
+                result["metrics"]["passed"] = False
+            return result
+
+    provider = StubProvider()
+    source = engineering.prepare(tmp_path, job, provider, FailFirstSanity(), config)
+    assert source.parent.name == "reference-02"
+    audits = [call for call in provider.calls if call[1] == "audit"]
+    # Zero audits spent on failing reference-01; 2 fresh audits on passing reference-02.
+    assert [call[2]["version"] for call in audits] == ["reference-02", "reference-02"]
+
+
+def test_checks_before_audit_skips_auditing_slow_optimization_but_audits_fast_one(tmp_path, experiment):
+    job, config = experiment
+    config["code_audit"].update(checks_before_audit=True, skip_redundant_release_audit=True)
+
+    # Slow optimization (<1.05x) should be rejected before spending any audit call on it.
+    provider_slow = StubProvider(benchmark=True)
+    source_slow = engineering.prepare(tmp_path / "slow", job, provider_slow, StubRunner(candidate_speed=101), config)
+    assert source_slow.parent.name == "reference-01"
+    opt_audits_slow = [c for c in provider_slow.calls if c[1] == "audit" and c[2]["version"] == "optimization"]
+    assert opt_audits_slow == []
+
+    # Fast equivalent optimization MUST still be audited before acceptance.
+    provider_fast = StubProvider(benchmark=True)
+    source_fast = engineering.prepare(tmp_path / "fast", job, provider_fast, StubRunner(candidate_speed=160), config)
+    assert source_fast.parent.name == "optimization"
+    opt_audits_fast = [c for c in provider_fast.calls if c[1] == "audit" and c[2]["version"] == "optimization"]
+    assert len(opt_audits_fast) == 2
