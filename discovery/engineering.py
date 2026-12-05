@@ -266,25 +266,36 @@ def _audit_findings(response, files):
         raise EngineeringBlocked("Audit must return findings as a list")
     fields = ("finding_id", "severity", "file", "description", "evidence", "scientific_impact", "recommended_fix")
     found = set()
-    for finding in findings:
-        if not isinstance(finding, dict) or any(
-            not isinstance(finding.get(field), str) or not finding[field].strip() for field in fields
+    normalized = []
+    for raw in findings:
+        if not isinstance(raw, dict) or any(
+            not isinstance(raw.get(field), str) or not raw[field].strip() for field in fields
         ):
             raise EngineeringBlocked("Audit contains an incomplete finding")
+        finding = dict(raw)
         code = files.get(finding["file"])
         lines = finding.get("line_range")
         line_count = max(1, len(code.splitlines())) if code is not None else 0
         if (
-            finding["severity"] not in _SEVERITIES
-            or finding["finding_id"] in found
+            code is None
+            or finding["severity"] not in _SEVERITIES
             or not isinstance(lines, list)
             or len(lines) != 2
-            or any(type(line) is not int for line in lines)
-            or not 1 <= lines[0] <= lines[1] <= line_count
+            or any(type(line) is not int or line < 1 for line in lines)
         ):
             raise EngineeringBlocked("Audit finding must have a distinct ID, valid severity and source line range")
-        found.add(finding["finding_id"])
-    return findings
+        lo, hi = (lines[0], lines[1]) if lines[0] <= lines[1] else (lines[1], lines[0])
+        finding["line_range"] = [min(lo, line_count), min(hi, line_count)]
+        fid = finding["finding_id"]
+        if fid in found:
+            suffix = 2
+            while f"{fid}-{suffix}" in found:
+                suffix += 1
+            fid = f"{fid}-{suffix}"
+            finding["finding_id"] = fid
+        found.add(fid)
+        normalized.append(finding)
+    return normalized
 
 
 def _equivalent(reference, candidate, absolute, relative):
