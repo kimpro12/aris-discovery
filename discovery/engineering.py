@@ -420,8 +420,9 @@ class _Preparation:
         pinned_perf = {k: v for k, v in self.config.items() if k not in UNPINNED_PERFORMANCE_KEYS}
         pinned_audit = {k: v for k, v in self.audit.items() if k not in UNPINNED_CODE_AUDIT_KEYS}
         pinned_models = normalize_pinned_models(self.kernel_policy)
+        pinned_job = {k: v for k, v in self.job.items() if k != "heartbeat_seconds"}
         self.context = _fingerprint(
-            {"job": self.job, "performance": pinned_perf, "audit": pinned_audit,
+            {"job": pinned_job, "performance": pinned_perf, "audit": pinned_audit,
              "gpu_ids": self.gpus, "models": pinned_models}
         )
         pointer = self.folder / "context.json"

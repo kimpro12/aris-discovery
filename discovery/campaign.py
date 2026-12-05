@@ -257,7 +257,10 @@ class Campaign:
         if required_metrics:
             job["required_metrics"] = list(required_metrics)
         if spec.get("heartbeat_seconds") is not None:
-            job["heartbeat_seconds"] = spec["heartbeat_seconds"]
+            hb = spec["heartbeat_seconds"]
+            if gpus and isinstance(hb, (int, float)) and hb < 300:
+                hb = 300
+            job["heartbeat_seconds"] = hb
         if spec.get("resume_from") is not None:
             job["resume_from"] = spec["resume_from"]
         rigor = "exploration" if phase == "pilot" else spec.get("rigor", experiment.get("rigor", "investigation"))
