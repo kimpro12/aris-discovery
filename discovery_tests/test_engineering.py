@@ -338,3 +338,28 @@ def test_checks_before_audit_skips_auditing_slow_optimization_but_audits_fast_on
     assert source_fast.parent.name == "optimization"
     opt_audits_fast = [c for c in provider_fast.calls if c[1] == "audit" and c[2]["version"] == "optimization"]
     assert len(opt_audits_fast) == 2
+
+
+def test_max_high_blocking_cycles_stops_high_pingpong_but_still_blocks_critical(tmp_path, experiment):
+    job, config = experiment
+    config["code_audit"].update(
+        checks_before_audit=True,
+        skip_redundant_release_audit=True,
+        max_high_blocking_cycles=2,
+        max_audit_cycles=4,
+    )
+    # Persistent HIGH stops blocking on cycle 3 once checks pass.
+    source = engineering.prepare(tmp_path / "high", job, StubProvider(broken=True, fixable=False), StubRunner(), config)
+    assert source.parent.name == "reference-03"
+
+    # Persistent CRITICAL must STILL block every cycle and never pass.
+    class CriticalProvider(StubProvider):
+        def ask(self, role, task, payload, *, fresh=False):
+            if task == "audit":
+                f = finding()
+                f["severity"] = "CRITICAL"
+                return {"findings": [f]}
+            return super().ask(role, task, payload, fresh=fresh)
+
+    with pytest.raises(engineering.EngineeringBlocked, match="Audit cycle limit"):
+        engineering.prepare(tmp_path / "crit", job, CriticalProvider(), StubRunner(), config)

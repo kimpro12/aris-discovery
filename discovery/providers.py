@@ -131,9 +131,12 @@ TASKS = {
     "audit": (
         "Independently inspect the actual source and tests against the supplied experimental "
         "specification and assigned audit facet. Return findings as an array of objects with "
-        f"{FINDING_FIELDS}. Use blocking severity for reproducible correctness, integrity or "
-        "execution hazards. An empty array means no findings in the evidence inspected. "
-        "Never claim to have run a test."
+        f"{FINDING_FIELDS}. Reserve CRITICAL and HIGH strictly for concrete, reproducible bugs "
+        "that invalidate scientific conclusions, leak labels/eval data, miscompute primary "
+        "metrics, or crash on the actual experiment inputs. Classify hypothetical defensive "
+        "edge cases (e.g. malformed synthetic inputs outside the actual data pipeline), "
+        "auxiliary diagnostic heuristics, or minor refactoring preferences as MEDIUM or LOW. "
+        "An empty array means no findings in the evidence inspected. Never claim to have run a test."
     ),
     "supervise": (
         "Apply the supplied scientific-supervisor protocol. Interpret the raw experiment evidence "

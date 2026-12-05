@@ -40,7 +40,7 @@ _SEVERITIES = _BLOCKERS | {"MEDIUM", "LOW", "INFO"}
 _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _HF_REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _NON_HF_PREFIXES = frozenset({"sklearn", "scipy", "torch", "torchvision", "numpy", "xgboost", "lightgbm", "catboost", "statsmodels"})
-UNPINNED_CODE_AUDIT_KEYS = frozenset({"pilot_auditor_count", "skip_redundant_release_audit", "checks_before_audit"})
+UNPINNED_CODE_AUDIT_KEYS = frozenset({"pilot_auditor_count", "skip_redundant_release_audit", "checks_before_audit", "max_high_blocking_cycles"})
 UNPINNED_PERFORMANCE_KEYS = frozenset({"optimize_pilots", "min_estimated_gpu_hours_for_optimization", "precheck_hf_access"})
 _EXECUTION_CONTRACT = {
     "python": "Executable entry points and arguments only, no shell recipes.",
@@ -571,6 +571,12 @@ class _Preparation:
             return None
         return {"metrics": metrics, "elapsed_seconds": result.get("elapsed_seconds")}
 
+    def _blocking_severities(self, cycle):
+        limit = self.audit.get("max_high_blocking_cycles")
+        if isinstance(limit, int) and limit >= 0 and cycle > limit:
+            return {"CRITICAL"}
+        return _BLOCKERS
+
     def _references(self):
         cycles = self.audit.get("max_audit_cycles", 10)
         if type(cycles) is not int or not 1 <= cycles <= 99:
@@ -579,6 +585,7 @@ class _Preparation:
         task, details = "implement", {}
         for cycle in range(1, cycles + 1):
             label = f"reference-{cycle:02d}"
+            block_levels = self._blocking_severities(cycle)
             bundle, source = self._build(label, task, details)
             if checks_first:
                 failures = self._checks(label, bundle, source, "preflight")
@@ -586,13 +593,13 @@ class _Preparation:
                     task, details = "repair", {"bundle": bundle, "failed_checks": failures}
                     continue
                 preliminary = self._audits(label, bundle, "preflight")
-                blockers = [finding for finding in preliminary if finding["severity"] in _BLOCKERS]
+                blockers = [finding for finding in preliminary if finding["severity"] in block_levels]
                 if blockers:
                     task, details = "repair", {"bundle": bundle, "blocking_findings": blockers}
                     continue
             else:
                 preliminary = self._audits(label, bundle, "preflight")
-                blockers = [finding for finding in preliminary if finding["severity"] in _BLOCKERS]
+                blockers = [finding for finding in preliminary if finding["severity"] in block_levels]
                 if blockers:
                     task, details = "repair", {"bundle": bundle, "blocking_findings": blockers}
                     continue
@@ -603,7 +610,7 @@ class _Preparation:
             # Skip duplicate release audit on identical unmodified source when configured.
             if not self.audit.get("skip_redundant_release_audit", False):
                 final = self._audits(label, bundle, "release")
-                blockers = [finding for finding in final if finding["severity"] in _BLOCKERS]
+                blockers = [finding for finding in final if finding["severity"] in block_levels]
                 if blockers:
                     task, details = "repair", {"bundle": bundle, "blocking_findings": blockers}
                     continue

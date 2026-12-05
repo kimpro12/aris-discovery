@@ -26,7 +26,8 @@ code_audit:
   pilot_auditor_count: 2
   skip_redundant_release_audit: true
   checks_before_audit: true
-  max_audit_cycles: 10
+  max_high_blocking_cycles: 3
+  max_audit_cycles: 6
 performance:
   enabled: true
   optimize_pilots: false
