@@ -376,32 +376,46 @@ def _openai(settings: dict, instructions: str, payload: dict) -> dict:
     if not api_key:
         raise ProviderError(f"Set {key_name} or explicitly select the manual supervisor provider.")
     model = settings["model"]
-    body = {
-        "model": model,
-        "instructions": instructions,
-        "input": _json(payload),
-        "store": False,
-        "text": {"format": {"type": "json_object"}},
-        "reasoning": {"effort": settings.get("effort", "xhigh")},
-    }
     base_url = (settings.get("base_url") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
-    request = urllib.request.Request(
-        f"{base_url}/responses",
-        data=_json(body).encode(),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": "aris-discovery/1.0",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=int(settings.get("timeout_seconds", 900))) as stream:
-            envelope = _object(stream.read().decode(), "OpenAI Responses API")
-    except urllib.error.HTTPError as exc:
-        raise ProviderError(f"OpenAI returned HTTP {exc.code}. Check model access for {model}.") from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise ProviderError("OpenAI Responses API request failed or timed out.") from exc
+    retries = int(settings.get("max_retries", 2))
+    delay = float(settings.get("retry_delay_seconds", 5))
+    effort = settings.get("effort", "xhigh")
+    last_error = None
+    envelope = None
+    for attempt in range(retries + 1):
+        current_effort = "high" if (attempt >= 1 and effort == "xhigh" and last_error is not None) else effort
+        body = {
+            "model": model,
+            "instructions": instructions,
+            "input": _json(payload),
+            "store": False,
+            "text": {"format": {"type": "json_object"}},
+            "reasoning": {"effort": current_effort},
+        }
+        request = urllib.request.Request(
+            f"{base_url}/responses",
+            data=_json(body).encode(),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "aris-discovery/1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=int(settings.get("timeout_seconds", 900))) as stream:
+                envelope = _object(stream.read().decode(), "OpenAI Responses API")
+            break
+        except urllib.error.HTTPError as exc:
+            last_error = ProviderError(f"OpenAI returned HTTP {exc.code}. Check model access for {model}.")
+            if exc.code not in {429, 500, 502, 503, 504} or attempt >= retries:
+                raise last_error from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            last_error = ProviderError("OpenAI Responses API request failed or timed out.")
+            if attempt >= retries:
+                raise last_error from exc
+        if delay > 0:
+            time.sleep(delay * (attempt + 1))
     returned_model = str(envelope.get("model", ""))
     if returned_model != model and not re.fullmatch(re.escape(model) + r"-\d{4}-\d{2}-\d{2}", returned_model):
         raise ProviderError(f"OpenAI did not report model {model} or its dated snapshot.")
