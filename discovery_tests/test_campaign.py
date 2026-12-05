@@ -113,6 +113,7 @@ class CampaignTests(unittest.TestCase):
         cfg2["performance"]["min_estimated_gpu_hours_for_optimization"] = 0.0
         cfg2["performance"]["precheck_hf_access"] = False
         cfg2["execution"]["parallel_prepare_workers"] = 1
+        cfg2["models"]["scientific_supervisor"]["effort"] = "xhigh"
         campaign2 = Campaign(cfg2, EXAMPLE, self.root)
         campaign2._pinned(state)
         self.assertEqual(state["config_fingerprint"], fp1)

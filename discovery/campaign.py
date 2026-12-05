@@ -64,21 +64,33 @@ class Campaign:
         if control.get("paused") or control.get("stopped"):
             raise CampaignPaused("Campaign paused" if not control.get("stopped") else "Campaign stopped")
 
-    def _pinned(self, state):
-        # Operational limits and checkpoint mode can be adjusted to resume a run.
-        config = self.config
+    @staticmethod
+    def _pinned_digest(config):
         pinned = {key: val for key, val in config.items() if key not in {"execution", "research_loop", "monitoring", "output"}}
         if isinstance(pinned.get("code_audit"), dict):
             pinned["code_audit"] = {k: v for k, v in pinned["code_audit"].items() if k not in UNPINNED_CODE_AUDIT_KEYS}
         if isinstance(pinned.get("performance"), dict):
             pinned["performance"] = {k: v for k, v in pinned["performance"].items() if k not in UNPINNED_PERFORMANCE_KEYS}
+        if isinstance(pinned.get("models"), dict):
+            pinned["models"] = {
+                role: ({k: v for k, v in spec.items() if k != "effort"} if isinstance(spec, dict) else spec)
+                for role, spec in pinned["models"].items()
+            }
         pinned["backend"] = config["execution"]["backend"]
         pinned["gpu_ids"] = config["execution"]["gpu_ids"]
         pinned["timeouts"] = {key: config["execution"][key] for key in
                               ("default_timeout_seconds", "max_job_timeout_seconds")}
-        fingerprint = digest(pinned)
-        if state.get("config_fingerprint", fingerprint) != fingerprint:
-            raise ValueError("Campaign inputs or methodology changed. Use a new --state-dir.")
+        return digest(pinned)
+
+    def _pinned(self, state):
+        # Operational limits, reasoning effort, and checkpoint mode can be adjusted to resume a run.
+        config = self.config
+        fingerprint = self._pinned_digest(config)
+        saved = state.get("config_fingerprint")
+        if saved is not None and saved != fingerprint:
+            history = state.get("configuration_history") or []
+            if not (history and self._pinned_digest(history[-1]) == fingerprint):
+                raise ValueError("Campaign inputs or methodology changed. Use a new --state-dir.")
         state["config_fingerprint"] = fingerprint
         state.setdefault("configuration_history", [])
         if not state["configuration_history"] or state["configuration_history"][-1] != config:

@@ -359,7 +359,7 @@ def _openai(settings: dict, instructions: str, payload: dict) -> dict:
         "input": _json(payload),
         "store": False,
         "text": {"format": {"type": "json_object"}},
-        "reasoning": {"effort": settings.get("effort", "medium")},
+        "reasoning": {"effort": settings.get("effort", "xhigh")},
     }
     base_url = (settings.get("base_url") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
     request = urllib.request.Request(
