@@ -436,6 +436,7 @@ env.update({{
     "RESEARCH_RESULT": str(RESULT_PATH),
     "RESEARCH_HEARTBEAT": str(HEARTBEAT_PATH),
     "RESEARCH_ACCELERATOR": CFG["accelerator"],
+    "PYTHONDONTWRITEBYTECODE": "1",
     "PYTHONUNBUFFERED": "1",
     "TOKENIZERS_PARALLELISM": "false",
     "HF_HOME": env.get("HF_HOME", "/content/hf_cache"),

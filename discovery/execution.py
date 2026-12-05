@@ -517,6 +517,7 @@ def _worker(database, job_id, token):
         **{name: os.environ[name] for name in _RECIPE_ENV if name in os.environ},
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
         "CUDA_VISIBLE_DEVICES": ",".join(map(str, spec["gpu_ids"])),
+        "PYTHONDONTWRITEBYTECODE": "1",
         "RESEARCH_RESULT": str(result_path),
         "RESEARCH_HEARTBEAT": str(job_dir / "heartbeat"),
         "RESEARCH_CHECKPOINT": str(checkpoint),
