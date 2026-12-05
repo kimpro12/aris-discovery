@@ -147,8 +147,11 @@ TASKS = {
         "optional_experiments_backlog, experiments_not_worth_running, estimated_gpu_hours, "
         "decision, decision_rationale, and claims. Every recommended experiment contains "
         f"{EXPERIMENT_FIELDS}. Each claim has statement, status, scope and evidence_ids "
-        "referencing concrete successful job IDs. Choose decision from CONTINUE, REPAIR, "
-        "REPLICATE, BRANCH, PIVOT, KILL, COMPLETE, BLOCKED. Scope each claim to its evidence."
+        "referencing concrete successful job IDs. Choose current_claim_strength and every claim "
+        "status strictly from: EXPLORATORY, PROVISIONALLY_SUPPORTED, CONFIRMED_WITHIN_SCOPE, "
+        "PARTIALLY_SUPPORTED, CONTRADICTED, INCONCLUSIVE, NOT_TESTED. Choose decision strictly "
+        "from: CONTINUE, REPAIR, REPLICATE, BRANCH, PIVOT, KILL, COMPLETE, BLOCKED. Scope each "
+        "claim to its evidence."
     ),
 }
 

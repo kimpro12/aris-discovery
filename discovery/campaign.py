@@ -373,7 +373,7 @@ class Campaign:
         evidence = state["pilot_results"] + [job for r in state["rounds"] for job in r["results"]]
         resources = self.runner.status()
         settings = self.config["research_loop"]
-        output = self._ask("scientific_supervisor", "supervise", {
+        base_payload = {
             "round": number, "rounds": state["rounds"], "hypotheses": state["hypotheses"],
             "evidence": evidence, "branches": state["branches"], "claims": state["claims"],
             "negative_results": [job for job in evidence if job.get("decision") == "KILL"],
@@ -383,8 +383,32 @@ class Campaign:
             "novelty": state.get("novelty", {}), "optional_backlog": state["backlog"],
             "protocol": self._protocol(), "research_policy": settings,
             "final_assessment_due": number > settings["max_rounds"],
-        }, stable_key=f"supervisor-{number:03d}")
-        validate_supervision(output, state["hypotheses"], evidence)
+        }
+        sup_provider = self.config["models"]["scientific_supervisor"]["provider"]
+        max_attempts = 1 if (state.get("mock") or sup_provider == "manual") else 3
+        last_exc = None
+        output = None
+        for attempt in range(max_attempts):
+            if attempt == 0:
+                output = self._ask("scientific_supervisor", "supervise", base_payload,
+                                   stable_key=f"supervisor-{number:03d}")
+            else:
+                retry_payload = dict(
+                    base_payload,
+                    previous_validation_error=(
+                        f"Your previous supervision response failed schema validation: {last_exc}. "
+                        "Use only exact allowed enum strings for current_claim_strength, claims[].status, "
+                        "and decision, and satisfy all experiment schema requirements."
+                    ),
+                )
+                output = self._ask("scientific_supervisor", "supervise", retry_payload)
+            try:
+                validate_supervision(output, state["hypotheses"], evidence)
+                break
+            except ValueError as exc:
+                last_exc = exc
+                if attempt + 1 >= max_attempts:
+                    raise
         if (output["decision"] == "KILL" and evidence and
                 not any(job["status"] == "succeeded" for job in evidence)):
             output = dict(output, decision="BLOCKED", proposed_decision="KILL",
