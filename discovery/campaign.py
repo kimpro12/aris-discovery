@@ -77,8 +77,6 @@ class Campaign:
             pinned["models"] = normalize_pinned_models(pinned["models"])
         pinned["backend"] = config["execution"]["backend"]
         pinned["gpu_ids"] = config["execution"]["gpu_ids"]
-        pinned["timeouts"] = {key: config["execution"][key] for key in
-                              ("default_timeout_seconds", "max_job_timeout_seconds")}
         return digest(pinned)
 
     def _pinned(self, state):
@@ -258,8 +256,8 @@ class Campaign:
             job["required_metrics"] = list(required_metrics)
         if spec.get("heartbeat_seconds") is not None:
             hb = spec["heartbeat_seconds"]
-            if gpus and isinstance(hb, (int, float)) and hb < 300:
-                hb = 300
+            if gpus and isinstance(hb, (int, float)) and hb < 900:
+                hb = 900
             job["heartbeat_seconds"] = hb
         if spec.get("resume_from") is not None:
             job["resume_from"] = spec["resume_from"]
@@ -428,6 +426,8 @@ class Campaign:
                 "current_round": number,
                 "max_rounds": settings["max_rounds"],
                 "rounds_remaining_including_this": max(0, settings["max_rounds"] - number + 1),
+                "max_job_timeout_seconds": self.config["execution"]["max_job_timeout_seconds"],
+                "max_round_gpu_hours": self.config["execution"]["max_round_gpu_hours"],
             },
             "target_venues": self.config["project"].get("target_venues", []),
             "knowledge_summary": {
