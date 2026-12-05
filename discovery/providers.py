@@ -370,6 +370,70 @@ def _antigravity(settings: dict, role: str, prompt: str) -> dict:
     raise last_error  # pragma: no cover
 
 
+def _read_openai_response(stream) -> dict:
+    headers = getattr(stream, "headers", None)
+    content_type = ""
+    if headers is not None and hasattr(headers, "get"):
+        content_type = str(headers.get("Content-Type") or headers.get("content-type") or "").lower()
+    is_sse = "text/event-stream" in content_type
+    if not is_sse:
+        first_chunk = stream.readline()
+        if not first_chunk:
+            raise ProviderError("OpenAI Responses API returned an empty body.")
+        first_text = first_chunk.decode("utf-8", errors="replace") if isinstance(first_chunk, (bytes, bytearray)) else str(first_chunk)
+        stripped = first_text.lstrip()
+        if stripped.startswith(("event:", "data:")):
+            is_sse = True
+            pending_lines = [first_text]
+        else:
+            rest = stream.read()
+            rest_text = rest.decode("utf-8", errors="replace") if isinstance(rest, (bytes, bytearray)) else str(rest)
+            return _object(first_text + rest_text, "OpenAI Responses API")
+    else:
+        pending_lines = []
+
+    completed = None
+    deltas: list[str] = []
+    seen_model = ""
+    seen_status = ""
+
+    def iter_lines():
+        for line in pending_lines:
+            yield line
+        for raw in stream:
+            yield raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+
+    for line in iter_lines():
+        text = line.strip()
+        if not text.startswith("data:"):
+            continue
+        data = text[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        event = _object(data, "OpenAI Responses SSE event")
+        etype = event.get("type")
+        if etype in {"response.created", "response.in_progress"} and isinstance(event.get("response"), dict):
+            seen_model = str(event["response"].get("model") or seen_model)
+            seen_status = str(event["response"].get("status") or seen_status)
+        elif etype == "response.output_text.delta" and isinstance(event.get("delta"), str):
+            deltas.append(event["delta"])
+        elif etype == "response.completed" and isinstance(event.get("response"), dict):
+            completed = event["response"]
+        elif etype in {"response.failed", "error"}:
+            detail = event.get("error") or (event.get("response") or {}).get("error") or event
+            raise ProviderError(f"OpenAI Responses stream failed: {str(detail)[:300]}")
+
+    if completed is not None:
+        return completed
+    if deltas:
+        return {
+            "model": seen_model,
+            "status": seen_status or "completed",
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "".join(deltas)}]}],
+        }
+    raise ProviderError("OpenAI Responses stream ended without a completed response.")
+
+
 def _openai(settings: dict, instructions: str, payload: dict) -> dict:
     key_name = settings.get("key_env", "OPENAI_API_KEY")
     api_key = os.environ.get(key_name)
@@ -380,17 +444,18 @@ def _openai(settings: dict, instructions: str, payload: dict) -> dict:
     retries = int(settings.get("max_retries", 2))
     delay = float(settings.get("retry_delay_seconds", 5))
     effort = settings.get("effort", "xhigh")
+    use_stream = bool(settings.get("stream", True))
     last_error = None
     envelope = None
     for attempt in range(retries + 1):
-        current_effort = "high" if (attempt >= 1 and effort == "xhigh" and last_error is not None) else effort
         body = {
             "model": model,
             "instructions": instructions,
             "input": _json(payload),
             "store": False,
+            "stream": use_stream,
             "text": {"format": {"type": "json_object"}},
-            "reasoning": {"effort": current_effort},
+            "reasoning": {"effort": effort},
         }
         request = urllib.request.Request(
             f"{base_url}/responses",
@@ -404,7 +469,7 @@ def _openai(settings: dict, instructions: str, payload: dict) -> dict:
         )
         try:
             with urllib.request.urlopen(request, timeout=int(settings.get("timeout_seconds", 900))) as stream:
-                envelope = _object(stream.read().decode(), "OpenAI Responses API")
+                envelope = _read_openai_response(stream)
             break
         except urllib.error.HTTPError as exc:
             last_error = ProviderError(f"OpenAI returned HTTP {exc.code}. Check model access for {model}.")
