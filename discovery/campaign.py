@@ -4,11 +4,14 @@ import fcntl
 import json
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
 
-from .engineering import EngineeringBlocked, detect_hardware, prepare
+from .engineering import (EngineeringBlocked, UNPINNED_CODE_AUDIT_KEYS,
+                          UNPINNED_PERFORMANCE_KEYS, detect_hardware, prepare)
 from .execution import BudgetExceeded, ExecutionError, Runner
 from .knowledge import notes_snapshot, retrieve, synthesize
 from .monitor import CampaignMonitor, cleanup_disk, diagnose_job_failure
@@ -32,6 +35,8 @@ class Campaign:
         self.control_path = self.root / "control.json"
         self.provider = Provider(config, self.root)
         self.runner = Runner(self.root / "execution", config["execution"])
+        self._exec_lock = threading.Lock()
+        self._state_lock = threading.Lock()
 
     def state(self):
         return read(self.state_path, {
@@ -63,6 +68,10 @@ class Campaign:
         # Operational limits and checkpoint mode can be adjusted to resume a run.
         config = self.config
         pinned = {key: val for key, val in config.items() if key not in {"execution", "research_loop", "monitoring", "output"}}
+        if isinstance(pinned.get("code_audit"), dict):
+            pinned["code_audit"] = {k: v for k, v in pinned["code_audit"].items() if k not in UNPINNED_CODE_AUDIT_KEYS}
+        if isinstance(pinned.get("performance"), dict):
+            pinned["performance"] = {k: v for k, v in pinned["performance"].items() if k not in UNPINNED_PERFORMANCE_KEYS}
         pinned["backend"] = config["execution"]["backend"]
         pinned["gpu_ids"] = config["execution"]["gpu_ids"]
         pinned["timeouts"] = {key: config["execution"][key] for key in
@@ -216,7 +225,14 @@ class Campaign:
     def _protocol():
         return files("discovery").joinpath("SCIENTIFIC_SUPERVISOR_PROTOCOL.md").read_text()
 
-    def _experiment(self, experiment, number, phase, index):
+    def _prepare_workers(self, state):
+        if state.get("mock") or any(
+            spec.get("provider") in {"mock", "manual"} for spec in self.config["models"].values()
+        ):
+            return 1
+        return max(1, int(self.config["execution"].get("parallel_prepare_workers", 1)))
+
+    def _experiment(self, experiment, number, phase, index, *, required_metrics=None):
         self.check_control()
         limits = self.config["execution"]
         spec = experiment["minimum_viable_configuration"]
@@ -227,6 +243,8 @@ class Campaign:
             "hypothesis_id": experiment["hypothesis_id"], "round": number, "phase": phase,
             "timeout_seconds": timeout, "gpu_ids": gpus, "spec": experiment,
         }
+        if required_metrics:
+            job["required_metrics"] = list(required_metrics)
         if spec.get("heartbeat_seconds") is not None:
             job["heartbeat_seconds"] = spec["heartbeat_seconds"]
         if spec.get("resume_from") is not None:
@@ -246,9 +264,11 @@ class Campaign:
             return dict(result, status="budget_blocked", message="Insufficient total GPU-hour budget")
         try:
             source = prepare(self.root, job, self.provider, self.runner, self.config,
-                             before_step=self.check_control)
+                             before_step=self.check_control, exec_lock=self._exec_lock)
             self.check_control()
-            outcome = self.runner.run(job, source)
+            with self._exec_lock:
+                self.check_control()
+                outcome = self.runner.run(job, source)
             if outcome.get("status") != "succeeded":
                 diagnosis = diagnose_job_failure(outcome.get("job_dir"))
                 if diagnosis is not None:
@@ -271,14 +291,34 @@ class Campaign:
 
     def _pilots(self, state):
         by_id = {h["id"]: h for h in state["hypotheses"]}
-        for index, key in enumerate(state["shortlist"], 1):
-            if len(state["pilot_results"]) >= index:
-                continue
+        completed = {row["hypothesis_id"]: row for row in state["pilot_results"]}
+        pending = [(index, key) for index, key in enumerate(state["shortlist"], 1) if key not in completed]
+
+        def run_pilot(item):
+            index, key = item
             hypothesis = by_id[key]
-            result = self._experiment(hypothesis["pilot"], 0, "pilot", index)
+            req_metrics = sorted({
+                hypothesis["success_criteria"]["metric"],
+                hypothesis["kill_criteria"]["metric"],
+            })
+            result = self._experiment(hypothesis["pilot"], 0, "pilot", index, required_metrics=req_metrics)
             result["decision"] = pilot_decision(hypothesis, result)
-            state["pilot_results"].append(result)
-            self.save(state)
+            with self._state_lock:
+                completed[key] = result
+                state["pilot_results"] = [completed[k] for k in state["shortlist"] if k in completed]
+                self.save(state)
+            return result
+
+        workers = min(self._prepare_workers(state), len(pending)) if pending else 1
+        if workers <= 1:
+            for item in pending:
+                run_pilot(item)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(run_pilot, item) for item in pending]
+                for future in futures:
+                    future.result()
+
         promoted = [job["hypothesis_id"] for job in state["pilot_results"] if job["decision"] == "PROMOTE"]
         max_primary = min(self.config["hypotheses"]["primary_research_directions"],
                           self.config["research_loop"]["max_active_branches"])
@@ -297,11 +337,31 @@ class Campaign:
 
     def _execute_round(self, state, current, settings):
         recorded = {job["id"] for job in current["results"]}
-        for idx, experiment in enumerate(current["experiments"], 1):
-            if f"research-{current['number']:03d}-{idx:03d}" in recorded:
-                continue
-            current["results"].append(self._experiment(experiment, current["number"], "research", idx))
-            self.save(state)
+        pending = [
+            (idx, experiment)
+            for idx, experiment in enumerate(current["experiments"], 1)
+            if f"research-{current['number']:03d}-{idx:03d}" not in recorded
+        ]
+
+        def run_exp(item):
+            idx, experiment = item
+            result = self._experiment(experiment, current["number"], "research", idx)
+            with self._state_lock:
+                current["results"].append(result)
+                current["results"].sort(key=lambda job: job["id"])
+                self.save(state)
+            return result
+
+        workers = min(self._prepare_workers(state), len(pending)) if pending else 1
+        if workers <= 1:
+            for item in pending:
+                run_exp(item)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(run_exp, item) for item in pending]
+                for future in futures:
+                    future.result()
+
         current["results"].sort(key=lambda job: job["id"])
         current["executed"] = True
         self.save(state)

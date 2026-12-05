@@ -64,11 +64,20 @@ ENGINEERING_FIELDS = (
     "and use the same recipes, inputs and benchmark workload. You may set "
     "use_gpu false at the top level and per test/benchmark recipe for CPU-only work. An experiment "
     "writes its numeric metrics and any useful raw observations as a JSON object to the file "
-    "named by RESEARCH_RESULT. Correctness and sanity entrypoints write JSON with passed=true "
-    "only after asserting meaningful independent checks. The benchmark entrypoint writes "
-    "throughput, peak_vram_mb and the numeric equivalence metrics. Use RESEARCH_HEARTBEAT and "
-    "RESEARCH_CHECKPOINT when appropriate. Pin scientific settings from the experiment plan, "
-    "use the runner's assigned devices, and keep downloads within the authorized dataset policy."
+    "named by RESEARCH_RESULT. When job.required_metrics is provided, RESEARCH_RESULT MUST "
+    "include every listed key verbatim at the top level as a finite number, and the sanity "
+    "check must assert those keys are present and finite. Correctness and sanity entrypoints "
+    "write JSON with passed=true only after asserting meaningful independent checks. The "
+    "benchmark entrypoint writes throughput, peak_vram_mb and the numeric equivalence metrics. "
+    "When GPUs are allocated, write high-utilization GPU code directly from the first "
+    "implementation: enable TF32/bf16/fp16 where supported and scientifically safe, enable "
+    "cudnn.benchmark, use torch.inference_mode() and batched forward/generation sized to "
+    "saturate available VRAM (50-80% free VRAM, left-padding for causal LMs, SDPA attention "
+    "when available), avoid per-batch .item()/.cpu()/.numpy() sync stalls inside hot loops, "
+    "use pin_memory=True with non_blocking=True transfers, and keep reusable tensors GPU-resident. "
+    "Use RESEARCH_HEARTBEAT and RESEARCH_CHECKPOINT when appropriate. Pin scientific settings "
+    "from the experiment plan, use the runner's assigned devices, and keep downloads within "
+    "the authorized dataset policy."
 )
 TASKS = {
     "extract": (
@@ -91,8 +100,8 @@ TASKS = {
         "and kill_criteria. Each pilot is a fully specified experiment with these fields: "
         f"{EXPERIMENT_FIELDS}. Success and kill criteria are separate objects with metric, "
         "operator (one of >=, <=, >, <), and numeric threshold. Prefer one minimal "
-        "informative setting, pre-trained models, informative controls, and one seed for "
-        "exploration when appropriate."
+        "informative setting, ungated open-weights pre-trained models (unless HF_TOKEN access "
+        "is guaranteed), informative controls, and one seed for exploration when appropriate."
     ),
     "screen": (
         "Critique the hypotheses for importance, novelty, feasibility, and information "

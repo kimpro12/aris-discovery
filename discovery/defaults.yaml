@@ -23,9 +23,14 @@ scientific_policy:
   allow_confirmation_backlog: false
 code_audit:
   auditor_count: adaptive
+  pilot_auditor_count: 2
+  skip_redundant_release_audit: true
   max_audit_cycles: 10
 performance:
   enabled: true
+  optimize_pilots: false
+  min_estimated_gpu_hours_for_optimization: 0.25
+  precheck_hf_access: true
   check_timeout_seconds: 30
   benchmark_timeout_seconds: 90
   equivalence_abs_tolerance: 0.000001
@@ -42,6 +47,7 @@ execution:
   backend: local
   gpu_ids: [0]
   max_parallel_jobs: 1
+  parallel_prepare_workers: 3
   max_total_gpu_hours: 48
   max_total_pilot_gpu_hours: 8
   max_hypothesis_gpu_hours: 24

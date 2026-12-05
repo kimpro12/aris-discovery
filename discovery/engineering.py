@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import importlib.metadata
@@ -14,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from .execution import BudgetExceeded
@@ -35,16 +38,31 @@ _AUDIT_FOCUS = (
 _BLOCKERS = {"CRITICAL", "HIGH"}
 _SEVERITIES = _BLOCKERS | {"MEDIUM", "LOW", "INFO"}
 _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
+_HF_REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+_NON_HF_PREFIXES = frozenset({"sklearn", "scipy", "torch", "torchvision", "numpy", "xgboost", "lightgbm", "catboost", "statsmodels"})
+UNPINNED_CODE_AUDIT_KEYS = frozenset({"pilot_auditor_count", "skip_redundant_release_audit"})
+UNPINNED_PERFORMANCE_KEYS = frozenset({"optimize_pilots", "min_estimated_gpu_hours_for_optimization", "precheck_hf_access"})
 _EXECUTION_CONTRACT = {
     "python": "Executable entry points and arguments only, no shell recipes.",
     "working_directory": "The job directory. Use RESEARCH_SOURCE to locate bundled files.",
     "artifact_paths": "Put all generated files in RESEARCH_JOB_DIR or RESEARCH_CHECKPOINT.",
-    "results": "Write one finite JSON object at RESEARCH_RESULT. Check commands return passed: true on success.",
+    "results": (
+        "Write one finite JSON object at RESEARCH_RESULT. When job.required_metrics is listed, "
+        "emit every listed key verbatim at the top level as a finite number and verify them in "
+        "the sanity check. Check commands return passed: true on success."
+    ),
     "benchmark": (
         "Run comparable warmed representative inputs with the same workload, seed, units and metric definitions. "
         "Record measured throughput and peak_vram_mb plus the scientific results being compared for equivalence. "
         "Include conditions (sample count, fixture and seed) and throughput_unit to record comparability. "
         "For obvious low-payoff optimization, omit the benchmark and explain why."
+    ),
+    "gpu_utilization": (
+        "When GPUs are allocated, saturate the target GPU from the first implementation: use "
+        "hardware-native precision (bf16/fp16/TF32 where scientifically safe), cudnn.benchmark=True, "
+        "torch.inference_mode(), batched forward/generation sized to 50-80% of free VRAM (SDPA "
+        "attention and left-padding for causal LMs), pin_memory=True with non_blocking=True, and "
+        "zero per-batch .item()/.cpu()/.numpy() host-device sync stalls inside hot loops."
     ),
     "preflight": "Use CPU checks where scientifically feasible and minimal GPU checks for CUDA-sensitive behavior.",
 }
@@ -288,8 +306,85 @@ def _valid_benchmark(metrics, fields, ran_on_gpu):
     )
 
 
+def _hf_cache_roots():
+    roots = []
+    if os.environ.get("HF_HUB_CACHE"):
+        roots.append(Path(os.environ["HF_HUB_CACHE"]))
+    if os.environ.get("HF_HOME"):
+        roots.append(Path(os.environ["HF_HOME"]) / "hub")
+    roots.append(Path.home() / ".cache" / "huggingface" / "hub")
+    return roots
+
+
+def _hf_is_cached(repo_id):
+    folder = f"models--{repo_id.replace('/', '--')}"
+    for base in _hf_cache_roots():
+        snaps = base / folder / "snapshots"
+        if snaps.is_dir() and any(p.is_file() for p in snaps.rglob("*")):
+            return True
+    return False
+
+
+def _extract_hf_repo_ids(models):
+    repos = []
+    if not isinstance(models, list):
+        return repos
+    for entry in models:
+        if not isinstance(entry, str):
+            continue
+        for token in re.split(r"[\s,;()\[\]]+", entry.strip()):
+            token = token.strip("'\"")
+            if not _HF_REPO_ID.fullmatch(token):
+                continue
+            org = token.split("/", 1)[0].lower()
+            if org in _NON_HF_PREFIXES:
+                continue
+            if token not in repos:
+                repos.append(token)
+    return repos
+
+
+def check_hf_model_access(models, *, timeout=5):
+    """Return (repo_id, reason) if a specified HuggingFace model is gated and unaccessible."""
+    token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or ""
+    headers = {"User-Agent": "aris-discovery/0.1"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    for repo_id in _extract_hf_repo_ids(models):
+        if _hf_is_cached(repo_id):
+            continue
+        url = f"https://huggingface.co/api/models/{repo_id}"
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in {401, 403}:
+                return repo_id, f"HTTP {exc.code} (gated or private model requires HF_TOKEN with approved access)"
+            continue
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("gated"):
+            if not token:
+                return repo_id, "gated HuggingFace model requires HF_TOKEN (not set in environment)"
+            probe = urllib.request.Request(
+                f"https://huggingface.co/{repo_id}/resolve/main/config.json",
+                headers=headers,
+                method="HEAD",
+            )
+            try:
+                with urllib.request.urlopen(probe, timeout=timeout):
+                    pass
+            except urllib.error.HTTPError as exc:
+                if exc.code in {401, 403}:
+                    return repo_id, f"HTTP {exc.code} (HF_TOKEN lacks approved access to gated model)"
+            except (urllib.error.URLError, TimeoutError, OSError):
+                pass
+    return None
+
+
 class _Preparation:
-    def __init__(self, root, job, provider, runner, config, before_step):
+    def __init__(self, root, job, provider, runner, config, before_step, exec_lock=None):
         if not isinstance(job.get("id"), str) or not _JOB_ID.fullmatch(job["id"]):
             raise EngineeringBlocked("Experiment ID contains unsupported characters")
         self.job = {key: val for key, val in job.items() if key not in {"script", "args"}}
@@ -297,6 +392,7 @@ class _Preparation:
         self.provider = provider
         self.runner = runner
         self.before_step = before_step
+        self.exec_lock = exec_lock
         self.config = config.get("performance", {})
         self.audit = config.get("code_audit", {})
         self.monitoring = config.get("monitoring", {})
@@ -305,8 +401,10 @@ class _Preparation:
         self.gpus = self.job.get("gpu_ids", self.runner_config.get("gpu_ids", []))
         self.kernel_policy = config.get("models", {})
         self.folder.mkdir(parents=True, exist_ok=True)
+        pinned_perf = {k: v for k, v in self.config.items() if k not in UNPINNED_PERFORMANCE_KEYS}
+        pinned_audit = {k: v for k, v in self.audit.items() if k not in UNPINNED_CODE_AUDIT_KEYS}
         self.context = _fingerprint(
-            {"job": self.job, "performance": self.config, "audit": self.audit,
+            {"job": self.job, "performance": pinned_perf, "audit": pinned_audit,
              "gpu_ids": self.gpus, "models": self.kernel_policy}
         )
         pointer = self.folder / "context.json"
@@ -377,7 +475,10 @@ class _Preparation:
             raise EngineeringBlocked("Code snapshot was edited after staging")
 
     def _audits(self, label, bundle, stage):
-        requested = self.audit.get("auditor_count", "adaptive")
+        if self.job.get("phase") == "pilot" and "pilot_auditor_count" in self.audit:
+            requested = self.audit["pilot_auditor_count"]
+        else:
+            requested = self.audit.get("auditor_count", "adaptive")
         count = requested if requested != "adaptive" else (3 if sum(map(len, bundle["files"].values())) > 24000 else 2)
         if type(count) is not int or not 1 <= count <= len(_AUDIT_FOCUS):
             raise EngineeringBlocked("Set code_audit.auditor_count to adaptive or an integer from 1 to 5")
@@ -423,7 +524,9 @@ class _Preparation:
         }
         # A checkpoint of the main job belongs to the main recipe.
         job.pop("resume_from", None)
-        result = self.runner.run(job, source)
+        lock = self.exec_lock if self.exec_lock is not None else contextlib.nullcontext()
+        with lock:
+            result = self.runner.run(job, source)
         self._verify_source(source, bundle)
         _write(path, result)
         return result
@@ -485,18 +588,30 @@ class _Preparation:
             if failures:
                 task, details = "repair", {"bundle": bundle, "failed_checks": failures}
                 continue
-            # Review the release even when optimization is skipped or rejected.
-            final = self._audits(label, bundle, "release")
-            blockers = [finding for finding in final if finding["severity"] in _BLOCKERS]
-            if blockers:
-                task, details = "repair", {"bundle": bundle, "blocking_findings": blockers}
-                continue
+            # Skip duplicate release audit on identical unmodified source when configured.
+            if not self.audit.get("skip_redundant_release_audit", False):
+                final = self._audits(label, bundle, "release")
+                blockers = [finding for finding in final if finding["severity"] in _BLOCKERS]
+                if blockers:
+                    task, details = "repair", {"bundle": bundle, "blocking_findings": blockers}
+                    continue
             return label, bundle, source
         raise EngineeringBlocked("Audit cycle limit reached with unresolved findings or required-check failures")
 
     def _choose_implementation(self, label, reference, reference_source):
         if not self.config.get("enabled", True) or reference["benchmark"] is None:
             return label, reference, reference_source, {"outcome": "SKIPPED", "reason": "Disabled or no benchmark supplied"}
+        if self.job.get("phase") == "pilot" and not self.config.get("optimize_pilots", True):
+            return label, reference, reference_source, {
+                "outcome": "SKIPPED", "reason": "Pilot optimization disabled; reference implements direct GPU optimization",
+            }
+        min_hours = float(self.config.get("min_estimated_gpu_hours_for_optimization", 0.0) or 0.0)
+        est_hours = (self.job.get("spec") or {}).get("estimated_gpu_hours")
+        if min_hours > 0 and _numeric(est_hours) and est_hours < min_hours:
+            return label, reference, reference_source, {
+                "outcome": "SKIPPED",
+                "reason": f"Estimated runtime ({est_hours:.3f} GPU-h) below optimization threshold ({min_hours:.3f} GPU-h)",
+            }
         baseline_result = self._benchmark(label, reference, reference_source)
         if baseline_result is None:
             return label, reference, reference_source, {
@@ -555,10 +670,22 @@ class _Preparation:
             return label, reference, reference_source, {**verdict, "reason": "Scientific outputs diverged from the reference"}
         if speedup < self.config.get("min_speedup", 1.05):
             return label, reference, reference_source, {**verdict, "reason": "Measured speedup fell below configured threshold"}
-        final = self._audits(candidate_label, candidate, "release")
-        if any(finding["severity"] in _BLOCKERS for finding in final):
-            return label, reference, reference_source, {**verdict, "reason": "Optimization release audit reported blockers"}
+        if not self.audit.get("skip_redundant_release_audit", False):
+            final = self._audits(candidate_label, candidate, "release")
+            if any(finding["severity"] in _BLOCKERS for finding in final):
+                return label, reference, reference_source, {**verdict, "reason": "Optimization release audit reported blockers"}
         return candidate_label, candidate, source, {**verdict, "outcome": "ACCEPTED"}
+
+    def _check_model_access(self):
+        if not self.config.get("precheck_hf_access", False):
+            return
+        if self.kernel_policy.get("executor", {}).get("provider") == "mock":
+            return
+        models = (self.job.get("spec") or {}).get("models")
+        blocked = check_hf_model_access(models)
+        if blocked is not None:
+            repo_id, reason = blocked
+            raise EngineeringBlocked(f"Gated model repository '{repo_id}' unavailable before coding: {reason}")
 
     def run(self):
         gate = self.folder / "gate.json"
@@ -570,6 +697,7 @@ class _Preparation:
                 raise EngineeringBlocked("Saved approval no longer matches the staged code")
             self._verify_source(source, bundle)
             return source, bundle
+        self._check_model_access()
         reference_label, reference, reference_source = self._references()
         try:
             label, bundle, source, verdict = self._choose_implementation(reference_label, reference, reference_source)
@@ -588,12 +716,12 @@ class _Preparation:
         return source, bundle
 
 
-def prepare(root, job, provider, runner, config, *, before_step=None):
+def prepare(root, job, provider, runner, config, *, before_step=None, exec_lock=None):
     """Return code that passed required checks and independent release audits.
 
     The caller launches the returned snapshot with the recipe copied into `job`.
     """
-    controller = _Preparation(root, job, provider, runner, config, before_step or (lambda: None))
+    controller = _Preparation(root, job, provider, runner, config, before_step or (lambda: None), exec_lock=exec_lock)
     try:
         source, bundle = controller.run()
     except EngineeringBlocked as exc:

@@ -98,3 +98,66 @@ class CampaignTests(unittest.TestCase):
                                   items[1:], 2, settings)
         self.assertEqual([item["hypothesis_id"] for item in second], ["h02"])
         self.assertEqual([branch["status"] for branch in state["branches"]], ["pivoted", "active"])
+
+    def test_operational_speed_knobs_do_not_invalidate_pinned_fingerprint(self):
+        campaign1 = Campaign(copy.deepcopy(self.config), EXAMPLE, self.root)
+        state = campaign1.state()
+        campaign1._pinned(state)
+        fp1 = state["config_fingerprint"]
+
+        cfg2 = copy.deepcopy(self.config)
+        cfg2["code_audit"]["skip_redundant_release_audit"] = False
+        cfg2["code_audit"]["pilot_auditor_count"] = 3
+        cfg2["performance"]["optimize_pilots"] = True
+        cfg2["performance"]["min_estimated_gpu_hours_for_optimization"] = 0.0
+        cfg2["performance"]["precheck_hf_access"] = False
+        cfg2["execution"]["parallel_prepare_workers"] = 1
+        campaign2 = Campaign(cfg2, EXAMPLE, self.root)
+        campaign2._pinned(state)
+        self.assertEqual(state["config_fingerprint"], fp1)
+
+    def test_parallel_pilot_preparation_preserves_order_and_serializes_execution(self):
+        import threading
+        import time
+
+        campaign = Campaign(copy.deepcopy(self.config), EXAMPLE, self.root)
+        state = campaign.state()
+        state["hypotheses"] = copy.deepcopy(self.hypotheses)
+        state["shortlist"] = [h["id"] for h in state["hypotheses"]]
+        active_exec = 0
+        max_concurrent_exec = 0
+        max_concurrent_prep = 0
+        active_prep = 0
+        mu = threading.Lock()
+        seen_required = {}
+
+        def fake_experiment(exp, number, phase, index, *, required_metrics=None):
+            nonlocal active_prep, max_concurrent_prep, active_exec, max_concurrent_exec
+            with mu:
+                active_prep += 1
+                max_concurrent_prep = max(max_concurrent_prep, active_prep)
+                seen_required[exp["hypothesis_id"]] = required_metrics
+            time.sleep(0.06 if index == 1 else 0.01)
+            with mu:
+                active_prep -= 1
+            with campaign._exec_lock:
+                with mu:
+                    active_exec += 1
+                    max_concurrent_exec = max(max_concurrent_exec, active_exec)
+                time.sleep(0.03)
+                with mu:
+                    active_exec -= 1
+            return {"id": f"pilot-000-{index:03d}", "hypothesis_id": exp["hypothesis_id"],
+                    "status": "succeeded", "metrics": {required_metrics[0]: 1.0}}
+
+        with patch.object(campaign, "_prepare_workers", return_value=2), \
+             patch.object(campaign, "_experiment", side_effect=fake_experiment), \
+             patch.object(campaign, "_novelty"):
+            campaign._pilots(state)
+
+        self.assertEqual([r["hypothesis_id"] for r in state["pilot_results"]], state["shortlist"])
+        self.assertEqual(max_concurrent_exec, 1)
+        self.assertGreaterEqual(max_concurrent_prep, 2)
+        for h in state["hypotheses"]:
+            expected = sorted({h["success_criteria"]["metric"], h["kill_criteria"]["metric"]})
+            self.assertEqual(seen_required[h["id"]], expected)

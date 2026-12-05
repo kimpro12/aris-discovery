@@ -237,3 +237,66 @@ def test_missing_gpu_fails_before_provider_calls(tmp_path, experiment):
     with pytest.raises(engineering.EngineeringBlocked, match="absent from the local"):
         engineering.prepare(tmp_path, job, provider, runner, config)
     assert provider.calls == runner.calls == []
+
+
+def test_skip_redundant_release_audit_and_pilot_auditor_count(tmp_path, experiment):
+    job, config = experiment
+    config["code_audit"].update(auditor_count=4, pilot_auditor_count=2, skip_redundant_release_audit=True)
+    provider = StubProvider()
+    runner = StubRunner()
+    source = engineering.prepare(tmp_path, job, provider, runner, config)
+    assert source.parent.name == "reference-01"
+    audits = [call for call in provider.calls if call[1] == "audit"]
+    assert len(audits) == 2
+    assert all(call[2]["stage"] == "preflight" for call in audits)
+
+
+def test_optimize_pilots_disabled_and_min_gpu_hours_threshold(tmp_path, experiment):
+    job, config = experiment
+    config["performance"]["optimize_pilots"] = False
+    provider = StubProvider(benchmark=True)
+    runner = StubRunner()
+    source = engineering.prepare(tmp_path, job, provider, runner, config)
+    assert source.parent.name == "reference-01"
+    assert not any(call[1] == "optimize" for call in provider.calls)
+    verdict = json.loads((tmp_path / "engineering" / job["id"] / "benchmarks" / "decision.json").read_text())
+    assert verdict["outcome"] == "SKIPPED"
+    assert "Pilot optimization disabled" in verdict["reason"]
+
+    # Non-pilot below min_estimated_gpu_hours_for_optimization also skips optimize cleanly.
+    job2 = dict(job, id="research-001-001", phase="research", spec={"estimated_gpu_hours": 0.1})
+    config2 = {
+        "code_audit": {"auditor_count": 2, "max_audit_cycles": 3, "skip_redundant_release_audit": True},
+        "performance": {"enabled": True, "min_estimated_gpu_hours_for_optimization": 0.25, "check_timeout_seconds": 15},
+    }
+    provider2 = StubProvider(benchmark=True)
+    source2 = engineering.prepare(tmp_path, job2, provider2, StubRunner(), config2)
+    assert source2.parent.name == "reference-01"
+    assert not any(call[1] == "optimize" for call in provider2.calls)
+
+
+def test_hf_gated_precheck_blocks_before_coding(tmp_path, experiment, monkeypatch):
+    job, config = experiment
+    job["spec"]["models"] = ["meta-llama/Llama-3.1-8B-Instruct"]
+    config["performance"]["precheck_hf_access"] = True
+    monkeypatch.setattr(
+        engineering,
+        "check_hf_model_access",
+        lambda models: ("meta-llama/Llama-3.1-8B-Instruct", "gated HuggingFace model requires HF_TOKEN"),
+    )
+    provider = StubProvider()
+    runner = StubRunner()
+    with pytest.raises(engineering.EngineeringBlocked, match="meta-llama/Llama-3.1-8B-Instruct"):
+        engineering.prepare(tmp_path, job, provider, runner, config)
+    assert provider.calls == runner.calls == []
+    assert (tmp_path / "engineering" / job["id"] / "blocked.json").exists()
+
+
+def test_extract_hf_repo_ids_filters_non_hf_names():
+    ids = engineering._extract_hf_repo_ids([
+        "Qwen/Qwen2.5-7B-Instruct (bf16)",
+        "sklearn/LogisticRegression",
+        "meta-llama/Llama-3.1-8B-Instruct",
+        "plain_mlp_baseline",
+    ])
+    assert ids == ["Qwen/Qwen2.5-7B-Instruct", "meta-llama/Llama-3.1-8B-Instruct"]
