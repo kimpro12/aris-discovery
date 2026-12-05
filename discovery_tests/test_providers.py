@@ -144,6 +144,36 @@ class ProvidersTest(unittest.TestCase):
             self.assertEqual(Provider(models, self.root).ask(ROLE, "supervise", {"evidence": []}), {"ok": True})
         self.assertEqual(seen, ["https://proxy.example/v1/responses"])
 
+    def test_openai_responses_parses_sse_stream_completed_event(self):
+        models = {ROLE: {"provider": "openai", "model": "gpt-6.2-sol", "effort": "xhigh"}}
+        completed = {
+            "type": "response.completed",
+            "response": {
+                "status": "completed", "model": "gpt-6.2-sol",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": '{"decision":"CONTINUE"}'}]}],
+            },
+        }
+        sse = (
+            "event: response.created\n"
+            'data: {"type":"response.created","response":{"model":"gpt-6.2-sol","status":"in_progress"}}\n\n'
+            "event: response.output_text.delta\n"
+            'data: {"type":"response.output_text.delta","delta":"{\\"decision\\":\\"CONTINUE\\"}"}\n\n'
+            "event: response.completed\n"
+            f"data: {json.dumps(completed)}\n\n"
+            "data: [DONE]\n\n"
+        )
+
+        def fake_urlopen(request, **_):
+            body = json.loads(request.data)
+            self.assertTrue(body["stream"])
+            self.assertEqual(body["reasoning"]["effort"], "xhigh")
+            return io.BytesIO(sse.encode())
+
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-only", "OPENAI_BASE_URL": ""}), patch(
+            "discovery.providers.urllib.request.urlopen", side_effect=fake_urlopen
+        ):
+            self.assertEqual(Provider(models, self.root).ask(ROLE, "supervise", {"evidence": []}), {"decision": "CONTINUE"})
+
     def test_mock_supervisor_uses_evidence_to_plan_single_seed_confirmation(self):
         provider = Provider({ROLE: {"provider": "mock", "model": "mock"}}, self.root)
         no_effect = provider.ask(ROLE, "supervise", {"round": 1, "evidence": []})
