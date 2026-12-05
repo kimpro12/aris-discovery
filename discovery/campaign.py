@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -11,11 +12,11 @@ from importlib.resources import files
 from pathlib import Path
 
 from .engineering import (EngineeringBlocked, UNPINNED_CODE_AUDIT_KEYS,
-                          UNPINNED_PERFORMANCE_KEYS, detect_hardware,
-                          normalize_pinned_models, prepare)
+                          UNPINNED_PERFORMANCE_KEYS, _hf_cache_roots,
+                          detect_hardware, normalize_pinned_models, prepare)
 from .execution import BudgetExceeded, ExecutionError, Runner
 from .knowledge import notes_snapshot, retrieve, synthesize
-from .monitor import CampaignMonitor, cleanup_disk, diagnose_job_failure
+from .monitor import CampaignMonitor, cleanup_disk, diagnose_job_failure, job_log_tail
 from .providers import Provider
 from .science import (TERMINAL_DECISIONS, pilot_decision, shortlist, validate_experiment,
                       validate_hypotheses, validate_screen, validate_supervision)
@@ -379,15 +380,65 @@ class Campaign:
             if self.controls().get("approved_round", 0) < current["number"]:
                 raise CampaignPaused(f"Round {current['number']} awaits research approve")
 
+    @staticmethod
+    def _cached_hf_models():
+        found = []
+        for root in _hf_cache_roots():
+            if not root.is_dir():
+                continue
+            for entry in sorted(root.iterdir()):
+                if entry.is_dir() and entry.name.startswith("models--"):
+                    snaps = entry / "snapshots"
+                    if snaps.is_dir() and any(p.is_file() for p in snaps.rglob("*")):
+                        repo_id = entry.name[len("models--"):].replace("--", "/", 1)
+                        if repo_id not in found:
+                            found.append(repo_id)
+        return found
+
+    @staticmethod
+    def _evidence_logs(evidence, max_jobs=8, max_chars=2000):
+        logs = {}
+        for job in evidence[-max_jobs:]:
+            job_dir = job.get("job_dir")
+            tail = job_log_tail(job_dir, max_chars=max_chars) if job_dir else ""
+            entry = {
+                "status": job.get("status"),
+                "elapsed_seconds": job.get("elapsed_seconds"),
+                "message": job.get("message"),
+                "engineering_gate": job.get("engineering_gate"),
+            }
+            if tail:
+                entry["output_log_tail"] = tail
+            if job.get("failure_diagnosis"):
+                entry["failure_diagnosis"] = job["failure_diagnosis"]
+            logs[job["id"]] = entry
+        return logs
+
     def _supervise(self, state, number):
         evidence = state["pilot_results"] + [job for r in state["rounds"] for job in r["results"]]
         resources = self.runner.status()
         settings = self.config["research_loop"]
+        graph = (state.get("knowledge") or {}).get("graph") or {}
         base_payload = {
-            "round": number, "rounds": state["rounds"], "hypotheses": state["hypotheses"],
-            "evidence": evidence, "branches": state["branches"], "claims": state["claims"],
+            "round": number,
+            "round_budget": {
+                "current_round": number,
+                "max_rounds": settings["max_rounds"],
+                "rounds_remaining_including_this": max(0, settings["max_rounds"] - number + 1),
+            },
+            "target_venues": self.config["project"].get("target_venues", []),
+            "knowledge_summary": {
+                "landscape": graph.get("landscape", ""),
+                "gaps": (graph.get("gaps") or [])[:10],
+            },
+            "rounds": state["rounds"], "hypotheses": state["hypotheses"],
+            "evidence": evidence,
+            "evidence_logs": self._evidence_logs(evidence),
+            "branches": state["branches"], "claims": state["claims"],
             "negative_results": [job for job in evidence if job.get("decision") == "KILL"],
             "resources": resources, "hardware": detect_hardware(),
+            "cached_hf_models": self._cached_hf_models(),
+            "hf_token_present": bool(os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")),
             "health": read(self.root / "health" / "latest.json"),
             "cached_computations": [job["id"] for job in evidence if job["status"] == "succeeded"],
             "novelty": state.get("novelty", {}), "optional_backlog": state["backlog"],
