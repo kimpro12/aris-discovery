@@ -403,9 +403,13 @@ class _Preparation:
         self.folder.mkdir(parents=True, exist_ok=True)
         pinned_perf = {k: v for k, v in self.config.items() if k not in UNPINNED_PERFORMANCE_KEYS}
         pinned_audit = {k: v for k, v in self.audit.items() if k not in UNPINNED_CODE_AUDIT_KEYS}
+        pinned_models = {
+            role: ({k: v for k, v in spec.items() if k != "effort"} if isinstance(spec, dict) else spec)
+            for role, spec in self.kernel_policy.items()
+        }
         self.context = _fingerprint(
             {"job": self.job, "performance": pinned_perf, "audit": pinned_audit,
-             "gpu_ids": self.gpus, "models": self.kernel_policy}
+             "gpu_ids": self.gpus, "models": pinned_models}
         )
         pointer = self.folder / "context.json"
         if pointer.exists() and _read(pointer) != self.context:
