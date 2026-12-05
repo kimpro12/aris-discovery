@@ -8,7 +8,7 @@ input:
   parallel_workers: 3
 models:
   researcher: {provider: antigravity, model: gemini-4-neon-high}
-  executor: {provider: antigravity, model: gemini-4-neon-high}
+  executor: {provider: antigravity, model: gemini-4-neon-medium}
   code_auditor: {provider: antigravity, model: gemini-4-neon-high}
   scientific_supervisor: {provider: manual, model: gpt-6.2-sol}
 hypotheses:
@@ -22,7 +22,7 @@ scientific_policy:
   preferred_experiment_groups_per_round: 3
   allow_confirmation_backlog: false
 code_audit:
-  auditor_count: adaptive
+  auditor_count: 2
   pilot_auditor_count: 2
   skip_redundant_release_audit: true
   checks_before_audit: true

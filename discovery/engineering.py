@@ -40,7 +40,23 @@ _SEVERITIES = _BLOCKERS | {"MEDIUM", "LOW", "INFO"}
 _JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _HF_REPO_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _NON_HF_PREFIXES = frozenset({"sklearn", "scipy", "torch", "torchvision", "numpy", "xgboost", "lightgbm", "catboost", "statsmodels"})
-UNPINNED_CODE_AUDIT_KEYS = frozenset({"pilot_auditor_count", "skip_redundant_release_audit", "checks_before_audit", "max_high_blocking_cycles"})
+UNPINNED_CODE_AUDIT_KEYS = frozenset({"auditor_count", "pilot_auditor_count", "skip_redundant_release_audit", "checks_before_audit", "max_high_blocking_cycles"})
+_MODEL_TIER_SUFFIX = re.compile(r"-(?:low|medium|high|xhigh)\Z")
+
+
+def normalize_pinned_models(models):
+    if not isinstance(models, dict):
+        return models
+    out = {}
+    for role, spec in models.items():
+        if not isinstance(spec, dict):
+            out[role] = spec
+            continue
+        cleaned = {k: v for k, v in spec.items() if k != "effort"}
+        if role in {"executor", "code_auditor"} and isinstance(cleaned.get("model"), str):
+            cleaned["model"] = _MODEL_TIER_SUFFIX.sub("", cleaned["model"])
+        out[role] = cleaned
+    return out
 UNPINNED_PERFORMANCE_KEYS = frozenset({"optimize_pilots", "min_estimated_gpu_hours_for_optimization", "precheck_hf_access"})
 _EXECUTION_CONTRACT = {
     "python": "Executable entry points and arguments only, no shell recipes.",
@@ -403,10 +419,7 @@ class _Preparation:
         self.folder.mkdir(parents=True, exist_ok=True)
         pinned_perf = {k: v for k, v in self.config.items() if k not in UNPINNED_PERFORMANCE_KEYS}
         pinned_audit = {k: v for k, v in self.audit.items() if k not in UNPINNED_CODE_AUDIT_KEYS}
-        pinned_models = {
-            role: ({k: v for k, v in spec.items() if k != "effort"} if isinstance(spec, dict) else spec)
-            for role, spec in self.kernel_policy.items()
-        }
+        pinned_models = normalize_pinned_models(self.kernel_policy)
         self.context = _fingerprint(
             {"job": self.job, "performance": pinned_perf, "audit": pinned_audit,
              "gpu_ids": self.gpus, "models": pinned_models}

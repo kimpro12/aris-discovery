@@ -108,12 +108,23 @@ class CampaignTests(unittest.TestCase):
         cfg2 = copy.deepcopy(self.config)
         cfg2["code_audit"]["skip_redundant_release_audit"] = False
         cfg2["code_audit"]["checks_before_audit"] = False
+        cfg2["code_audit"]["auditor_count"] = 2
         cfg2["code_audit"]["pilot_auditor_count"] = 3
         cfg2["performance"]["optimize_pilots"] = True
         cfg2["performance"]["min_estimated_gpu_hours_for_optimization"] = 0.0
         cfg2["performance"]["precheck_hf_access"] = False
         cfg2["execution"]["parallel_prepare_workers"] = 1
         cfg2["models"]["scientific_supervisor"]["effort"] = "xhigh"
+        cfg2["models"]["executor"]["model"] = "gemini-4-neon-medium"
+        cfg1_live = copy.deepcopy(self.config)
+        cfg1_live["models"]["executor"]["model"] = "gemini-4-neon-high"
+        s_live = campaign1.state()
+        Campaign(cfg1_live, EXAMPLE, self.root)._pinned(s_live)
+        cfg2_live = copy.deepcopy(cfg1_live)
+        cfg2_live["models"]["executor"]["model"] = "gemini-4-neon-medium"
+        cfg2_live["code_audit"]["auditor_count"] = 2
+        Campaign(cfg2_live, EXAMPLE, self.root)._pinned(s_live)
+        cfg2["models"]["executor"]["model"] = self.config["models"]["executor"]["model"]
         campaign2 = Campaign(cfg2, EXAMPLE, self.root)
         campaign2._pinned(state)
         self.assertEqual(state["config_fingerprint"], fp1)

@@ -11,7 +11,8 @@ from importlib.resources import files
 from pathlib import Path
 
 from .engineering import (EngineeringBlocked, UNPINNED_CODE_AUDIT_KEYS,
-                          UNPINNED_PERFORMANCE_KEYS, detect_hardware, prepare)
+                          UNPINNED_PERFORMANCE_KEYS, detect_hardware,
+                          normalize_pinned_models, prepare)
 from .execution import BudgetExceeded, ExecutionError, Runner
 from .knowledge import notes_snapshot, retrieve, synthesize
 from .monitor import CampaignMonitor, cleanup_disk, diagnose_job_failure
@@ -72,10 +73,7 @@ class Campaign:
         if isinstance(pinned.get("performance"), dict):
             pinned["performance"] = {k: v for k, v in pinned["performance"].items() if k not in UNPINNED_PERFORMANCE_KEYS}
         if isinstance(pinned.get("models"), dict):
-            pinned["models"] = {
-                role: ({k: v for k, v in spec.items() if k != "effort"} if isinstance(spec, dict) else spec)
-                for role, spec in pinned["models"].items()
-            }
+            pinned["models"] = normalize_pinned_models(pinned["models"])
         pinned["backend"] = config["execution"]["backend"]
         pinned["gpu_ids"] = config["execution"]["gpu_ids"]
         pinned["timeouts"] = {key: config["execution"][key] for key in

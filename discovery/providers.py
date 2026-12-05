@@ -130,13 +130,20 @@ TASKS = {
     ),
     "audit": (
         "Independently inspect the actual source and tests against the supplied experimental "
-        "specification and assigned audit facet. Return findings as an array of objects with "
-        f"{FINDING_FIELDS}. Reserve CRITICAL and HIGH strictly for concrete, reproducible bugs "
-        "that invalidate scientific conclusions, leak labels/eval data, miscompute primary "
-        "metrics, or crash on the actual experiment inputs. Classify hypothetical defensive "
-        "edge cases (e.g. malformed synthetic inputs outside the actual data pipeline), "
-        "auxiliary diagnostic heuristics, or minor refactoring preferences as MEDIUM or LOW. "
-        "An empty array means no findings in the evidence inspected. Never claim to have run a test."
+        "specification and assigned audit facet. Do NOT treat passing tests or runnable code as "
+        "sufficient. Return findings as an array of objects with "
+        f"{FINDING_FIELDS}. Reserve CRITICAL and HIGH strictly for concrete, reproducible "
+        "scientific, algorithmic, logic, or execution defects on the actual experiment: "
+        "(1) scientific/experimental validity bugs (data/label/eval leakage, confounded or "
+        "broken controls, split/class-balance mismatch across arms or against prior anchors, "
+        "unfair baseline budgets/prompts, specification drift from job.spec); "
+        "(2) mathematical/algorithmic logic bugs (wrong equations/signs/losses/aggregations, "
+        "broadcasting/indexing errors, miscomputed primary metrics, parser/label-polarity "
+        "flaws, silent fallbacks or unseeded variance); and (3) real crashes, OOM, or GPU "
+        "numerical/VRAM hazards on actual inputs. Classify purely hypothetical defensive edge "
+        "cases outside the real pipeline, auxiliary diagnostic heuristics, or style/refactoring "
+        "preferences as MEDIUM or LOW. An empty array means no findings in the evidence "
+        "inspected. Never claim to have run a test."
     ),
     "supervise": (
         "Apply the supplied scientific-supervisor protocol. Interpret the raw experiment evidence "
