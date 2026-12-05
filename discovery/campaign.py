@@ -435,6 +435,15 @@ class Campaign:
                 entry["output_log_tail"] = tail
             if job.get("failure_diagnosis"):
                 entry["failure_diagnosis"] = job["failure_diagnosis"]
+            if job_dir:
+                ckpt_dir = Path(job_dir) / "checkpoint"
+                if ckpt_dir.is_dir():
+                    ckpt_files = sorted(
+                        p.name for p in ckpt_dir.iterdir()
+                        if p.is_file() and not p.name.startswith(".")
+                    )[:20]
+                    if ckpt_files:
+                        entry["checkpoint_files"] = ckpt_files
             logs[job["id"]] = entry
         return logs
 

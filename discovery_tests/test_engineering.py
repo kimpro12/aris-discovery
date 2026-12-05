@@ -363,3 +363,44 @@ def test_max_high_blocking_cycles_stops_high_pingpong_but_still_blocks_critical(
 
     with pytest.raises(engineering.EngineeringBlocked, match="Audit cycle limit"):
         engineering.prepare(tmp_path / "crit", job, CriticalProvider(), StubRunner(), config)
+
+
+def test_reference_benchmark_crash_triggers_repair_before_launch(tmp_path, experiment):
+    job, config = experiment
+    config["code_audit"].update(skip_redundant_release_audit=True)
+    provider = StubProvider(benchmark=True)
+
+    class CrashingThenFixedRunner(StubRunner):
+        def run(self, run_job, source):
+            if run_job["args"] == ["--benchmark"] and "benchfix" not in run_job["id"] and "optimization" not in run_job["id"]:
+                return {"status": "failed", "elapsed_seconds": 0.1, "metrics": None, "message": "RuntimeError: fixture failed"}
+            return super().run(run_job, source)
+
+    source = engineering.prepare(tmp_path, job, provider, CrashingThenFixedRunner(candidate_speed=160), config)
+    repair_calls = [c for c in provider.calls if c[1] == "repair"]
+    assert len(repair_calls) == 1
+    assert repair_calls[0][2]["details"]["failed_checks"][0]["result"]["message"] == "RuntimeError: fixture failed"
+    # Repaired reference passed benchmark and allowed optimization to run cleanly.
+    assert source.parent.name == "optimization"
+
+
+def test_execution_contract_wording_change_does_not_break_resume(tmp_path, experiment):
+    job, config = experiment
+    provider = StubProvider()
+    prep1 = engineering._Preparation(tmp_path, job, provider, StubRunner(), config, lambda: None)
+    r1 = prep1._call("executor", "stage-1", "implement", {"job": job, "execution_contract": {"v": 1}})
+    r2 = prep1._call("executor", "stage-1", "implement", {"job": job, "execution_contract": {"v": 2}})
+    assert r1 == r2
+    assert len(provider.calls) == 1
+
+
+def test_evidence_logs_includes_saved_checkpoint_files(tmp_path):
+    from discovery.campaign import Campaign
+
+    job_dir = tmp_path / "job-1"
+    ckpt = job_dir / "checkpoint"
+    ckpt.mkdir(parents=True)
+    (ckpt / "block_qwen_sst2.json").write_text("{}", encoding="utf-8")
+    (ckpt / ".hidden").write_text("x", encoding="utf-8")
+    logs = Campaign._evidence_logs([{"id": "research-006-002", "status": "timeout", "job_dir": str(job_dir)}])
+    assert logs["research-006-002"]["checkpoint_files"] == ["block_qwen_sst2.json"]

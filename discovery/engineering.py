@@ -57,7 +57,14 @@ def normalize_pinned_models(models):
             cleaned["model"] = _MODEL_TIER_SUFFIX.sub("", cleaned["model"])
         out[role] = cleaned
     return out
-UNPINNED_PERFORMANCE_KEYS = frozenset({"optimize_pilots", "min_estimated_gpu_hours_for_optimization", "precheck_hf_access"})
+UNPINNED_PERFORMANCE_KEYS = frozenset({
+    "enabled",
+    "optimize_pilots",
+    "min_estimated_gpu_hours_for_optimization",
+    "precheck_hf_access",
+    "equivalence_abs_tolerance",
+    "equivalence_rel_tolerance",
+})
 _EXECUTION_CONTRACT = {
     "python": "Executable entry points and arguments only, no shell recipes.",
     "working_directory": "The job directory. Use RESEARCH_SOURCE to locate bundled files.",
@@ -502,10 +509,18 @@ class _Preparation:
     def _call(self, role, stage, task, payload, *, fresh=False):
         self.before_step()
         path = self.folder / "provider_responses" / f"{stage}.json"
-        request = {"role": role, "task": task, "payload": payload, "fresh": fresh}
+        # Exclude operational prompt prose (execution_contract) from cache fingerprint so harness
+        # wording updates never invalidate in-flight resumable engineering stages.
+        cache_payload = (
+            {k: v for k, v in payload.items() if k != "execution_contract"}
+            if isinstance(payload, dict)
+            else payload
+        )
+        request = {"role": role, "task": task, "payload": cache_payload, "fresh": fresh}
         if path.exists():
             cached = _read(path)
-            if cached["request"] != _fingerprint(request):
+            legacy_request = {"role": role, "task": task, "payload": payload, "fresh": fresh}
+            if cached["request"] not in {_fingerprint(request), _fingerprint(legacy_request)}:
                 raise EngineeringBlocked(f"Provider context for {stage} changed while resuming")
             return cached["response"]
         result = self.provider.ask(role, task, payload, fresh=fresh)
@@ -640,17 +655,28 @@ class _Preparation:
                 failures.append(entry)
         return failures
 
-    def _benchmark(self, label, bundle, source):
+    def _benchmark(self, label, bundle, source, *, return_failure=False):
         recipe = bundle["benchmark"]
         if recipe is None:
-            return None
+            return (None, None) if return_failure else None
         result = self._run_recipe(label, bundle, source, recipe, category="benchmarks")
         metrics = result.get("metrics")
         if result.get("status") != "succeeded" or not _valid_benchmark(
             metrics, bundle["equivalence_metrics"], bool(self.gpus and recipe["use_gpu"] and not self.is_tpu)
         ):
-            return None
-        return {"metrics": metrics, "elapsed_seconds": result.get("elapsed_seconds")}
+            if return_failure and result.get("status") == "failed":
+                entry = {"recipe": recipe, "result": result}
+                diagnosis = diagnose_job_failure(result.get("job_dir"))
+                if diagnosis is not None:
+                    entry["diagnosis"] = diagnosis
+                else:
+                    tail = job_log_tail(result.get("job_dir"))
+                    if tail:
+                        entry["log_tail"] = tail
+                return None, entry
+            return (None, None) if return_failure else None
+        out = {"metrics": metrics, "elapsed_seconds": result.get("elapsed_seconds")}
+        return (out, None) if return_failure else out
 
     def _blocking_severities(self, cycle):
         limit = self.audit.get("max_high_blocking_cycles")
@@ -712,7 +738,22 @@ class _Preparation:
                 "outcome": "SKIPPED",
                 "reason": f"Estimated runtime ({est_hours:.3f} GPU-h) below optimization threshold ({min_hours:.3f} GPU-h)",
             }
-        baseline_result = self._benchmark(label, reference, reference_source)
+        baseline_result, bench_crash = self._benchmark(label, reference, reference_source, return_failure=True)
+        if bench_crash is not None:
+            # A real runtime crash in the reference benchmark (e.g. broken model fixture or
+            # missing dataset namespace) will also crash the main job; repair it once before launch.
+            fix_label = f"{label}-benchfix"
+            fixed, fixed_source = self._build(
+                fix_label,
+                "repair",
+                {"bundle": reference, "failed_checks": [bench_crash]},
+            )
+            failures = self._checks(fix_label, fixed, fixed_source, "preflight")
+            if not failures:
+                audits = self._audits(fix_label, fixed, "preflight")
+                if not any(f["severity"] == "CRITICAL" for f in audits):
+                    label, reference, reference_source = fix_label, fixed, fixed_source
+                    baseline_result, _ = self._benchmark(label, reference, reference_source, return_failure=True)
         if baseline_result is None:
             return label, reference, reference_source, {
                 "outcome": "SKIPPED", "reason": "Reference benchmark failed or lacked usable measurements",
