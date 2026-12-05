@@ -11,10 +11,12 @@ from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
 
+from .colab_backend import ColabRunner, detect_colab_hardware, route_accelerator
 from .engineering import (EngineeringBlocked, UNPINNED_CODE_AUDIT_KEYS,
                           UNPINNED_PERFORMANCE_KEYS, _hf_cache_roots,
                           detect_hardware, normalize_pinned_models, prepare)
 from .execution import BudgetExceeded, ExecutionError, Runner
+from .hf_storage import HFStorage
 from .knowledge import notes_snapshot, retrieve, synthesize
 from .monitor import CampaignMonitor, cleanup_disk, diagnose_job_failure, job_log_tail
 from .providers import Provider
@@ -36,7 +38,22 @@ class Campaign:
         self.state_path = self.root / "campaign.json"
         self.control_path = self.root / "control.json"
         self.provider = Provider(config, self.root)
-        self.runner = Runner(self.root / "execution", config["execution"])
+        storage_cfg = config.get("storage", {})
+        self.storage = (
+            HFStorage(storage_cfg, project_name=config["project"]["name"])
+            if storage_cfg.get("enabled")
+            else None
+        )
+        backend = config["execution"].get("backend", "local")
+        if backend in {"colab", "hybrid"}:
+            self.runner = ColabRunner(
+                self.root / "execution",
+                config["execution"],
+                colab_cfg=config.get("colab", {}),
+                storage=self.storage,
+            )
+        else:
+            self.runner = Runner(self.root / "execution", config["execution"])
         self._exec_lock = threading.Lock()
         self._state_lock = threading.Lock()
 
@@ -68,14 +85,17 @@ class Campaign:
 
     @staticmethod
     def _pinned_digest(config):
-        pinned = {key: val for key, val in config.items() if key not in {"execution", "research_loop", "monitoring", "output"}}
+        pinned = {
+            key: val
+            for key, val in config.items()
+            if key not in {"execution", "research_loop", "monitoring", "output", "colab", "storage"}
+        }
         if isinstance(pinned.get("code_audit"), dict):
             pinned["code_audit"] = {k: v for k, v in pinned["code_audit"].items() if k not in UNPINNED_CODE_AUDIT_KEYS}
         if isinstance(pinned.get("performance"), dict):
             pinned["performance"] = {k: v for k, v in pinned["performance"].items() if k not in UNPINNED_PERFORMANCE_KEYS}
         if isinstance(pinned.get("models"), dict):
             pinned["models"] = normalize_pinned_models(pinned["models"])
-        pinned["backend"] = config["execution"]["backend"]
         pinned["gpu_ids"] = config["execution"]["gpu_ids"]
         return digest(pinned)
 
@@ -252,6 +272,8 @@ class Campaign:
             "hypothesis_id": experiment["hypothesis_id"], "round": number, "phase": phase,
             "timeout_seconds": timeout, "gpu_ids": gpus, "spec": experiment,
         }
+        if limits.get("backend") in {"colab", "hybrid"}:
+            job["target_accelerator"] = route_accelerator(job, self.config.get("colab", {}))
         if required_metrics:
             job["required_metrics"] = list(required_metrics)
         if spec.get("heartbeat_seconds") is not None:
@@ -291,6 +313,7 @@ class Campaign:
                             self.root,
                             runner_status=self.runner.status(),
                             target_free_gb=float(mon_cfg.get("target_free_disk_gb", 12)),
+                            storage=self.storage,
                         )
             gate = read(self.root / "engineering" / job["id"] / "gate.json", {})
             return result | outcome | {"engineering_gate": gate}
@@ -439,7 +462,19 @@ class Campaign:
             "evidence_logs": self._evidence_logs(evidence),
             "branches": state["branches"], "claims": state["claims"],
             "negative_results": [job for job in evidence if job.get("decision") == "KILL"],
-            "resources": resources, "hardware": detect_hardware(),
+            "resources": resources,
+            "hardware": (
+                {
+                    "backend": self.config["execution"]["backend"],
+                    "local_host": detect_hardware(),
+                    "colab_accelerators": {
+                        acc: detect_colab_hardware(acc)
+                        for acc in self.config.get("colab", {}).get("accelerators", ["tpu_v6e1", "gpu_l4"])
+                    },
+                }
+                if self.config["execution"].get("backend") in {"colab", "hybrid"}
+                else detect_hardware()
+            ),
             "cached_hf_models": self._cached_hf_models(),
             "hf_token_present": bool(os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")),
             "health": read(self.root / "health" / "latest.json"),
@@ -570,6 +605,7 @@ class Campaign:
                 gpu_ids=self.config["execution"]["gpu_ids"],
                 settings=monitor_cfg,
                 runner=self.runner,
+                storage=self.storage,
                 on_critical_disk=_pause_on_disk,
             ):
                 for phase, stage in (("knowledge", self._knowledge), ("hypotheses", self._hypotheses),

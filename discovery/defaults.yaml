@@ -56,6 +56,28 @@ execution:
   max_round_gpu_hours: 8
   default_timeout_seconds: 900
   max_job_timeout_seconds: 14400
+colab:
+  auth: adc
+  binary: colab
+  accelerators: [tpu_v6e1, gpu_l4]
+  default_accelerator: auto
+  l4_max_estimated_gpu_hours: 0.25
+  max_total_compute_units: 800
+  auto_stop_after_job: true
+  attach_existing_session: true
+  request_timeout_seconds: 240
+  assign_retries: 2
+  tpu_packages: [transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
+  l4_packages: [transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
+storage:
+  enabled: false
+  provider: hf_dataset
+  hf_repo_id: ""
+  prefix: ""
+  token_env: HF_TOKEN
+  private: true
+  sync_checkpoints: true
+  offload_on_disk_cleanup: true
 monitoring:
   enabled: true
   interval_seconds: 1200

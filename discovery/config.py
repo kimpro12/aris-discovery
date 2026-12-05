@@ -51,14 +51,31 @@ def load(path):
                 if value != "adaptive" and (type(value) is not int or not 1 <= value <= 5):
                     raise ValueError(f"{field} must be adaptive or 1 through 5")
             elif type(example) in (int, float):
-                zero_allowed = key.startswith(("max_total", "max_hypothesis", "max_round_gpu", "equivalence_", "min_free_disk", "target_free_disk", "min_estimated_gpu_hours", "max_high_blocking_cycles"))
+                zero_allowed = key.startswith((
+                    "max_total", "max_hypothesis", "max_round_gpu", "equivalence_",
+                    "min_free_disk", "target_free_disk", "min_estimated_gpu_hours",
+                    "max_high_blocking_cycles", "l4_max_estimated_gpu_hours", "assign_retries",
+                ))
                 number(value, field, lower=0 if zero_allowed else 1, integer=type(example) is int)
             elif type(value) is not type(example):
                 raise ValueError(f"{field} must be {type(example).__name__}")
-            elif isinstance(value, str) and not value.strip():
+            elif isinstance(value, str) and not value.strip() and field not in {"storage.hf_repo_id", "storage.prefix"}:
                 raise ValueError(f"{field} is empty")
-    if config["execution"]["backend"] != "local":
-        raise ValueError("Only the local Linux execution backend is implemented")
+    if config["execution"]["backend"] not in {"local", "colab", "hybrid"}:
+        raise ValueError("execution.backend must be local, colab, or hybrid")
+    colab_cfg = config["colab"]
+    valid_accelerators = {"tpu_v6e1", "tpu_v5e1", "gpu_l4", "gpu_t4", "gpu_a100", "gpu_h100"}
+    if colab_cfg["auth"] not in {"adc", "oauth2"}:
+        raise ValueError("colab.auth must be adc or oauth2")
+    if not colab_cfg["accelerators"] or any(a not in valid_accelerators for a in colab_cfg["accelerators"]):
+        raise ValueError("colab.accelerators must contain valid Colab accelerator names")
+    if colab_cfg["default_accelerator"] not in ({"auto"} | valid_accelerators):
+        raise ValueError("colab.default_accelerator must be auto or a valid Colab accelerator")
+    storage_cfg = config["storage"]
+    if storage_cfg["provider"] != "hf_dataset":
+        raise ValueError("storage.provider must be hf_dataset")
+    if storage_cfg["private"] is not True:
+        raise ValueError("storage.private must be true; public storage repositories are forbidden")
     gpu_ids = config["execution"]["gpu_ids"]
     if any(type(gpu) is not int or gpu < 0 for gpu in gpu_ids) or len(set(gpu_ids)) != len(gpu_ids):
         raise ValueError("execution.gpu_ids must contain distinct nonnegative integers")

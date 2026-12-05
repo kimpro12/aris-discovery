@@ -57,6 +57,7 @@ def _json(value):
 
 def _doctor(config):
     hardware = detect_hardware()
+    backend = config["execution"].get("backend", "local")
     available = {gpu["index"] for gpu in hardware["gpus"]}
     active = config["execution"]["gpu_ids"]
     routes = {}
@@ -67,8 +68,30 @@ def _doctor(config):
             routes[role]["api_key_present"] = bool(os.environ.get(spec.get("key_env", "OPENAI_API_KEY")))
         if provider == "antigravity":
             routes[role]["cli_present"] = bool(shutil.which(spec.get("binary", "agy")))
-    _json({"hardware": hardware, "unavailable_gpu_ids": sorted(set(active) - available),
-           "models": routes, "live_authentication_checked": False})
+    out = {
+        "backend": backend,
+        "hardware": hardware,
+        "unavailable_gpu_ids": [] if backend in {"colab", "hybrid"} else sorted(set(active) - available),
+        "models": routes,
+        "live_authentication_checked": False,
+    }
+    if backend in {"colab", "hybrid"}:
+        colab_cfg = config.get("colab", {})
+        out["colab"] = {
+            "cli_present": bool(shutil.which(colab_cfg.get("binary", "colab"))),
+            "auth": colab_cfg.get("auth", "adc"),
+            "accelerators": colab_cfg.get("accelerators", []),
+            "default_accelerator": colab_cfg.get("default_accelerator", "auto"),
+        }
+    storage_cfg = config.get("storage", {})
+    if storage_cfg.get("enabled"):
+        out["storage"] = {
+            "provider": storage_cfg.get("provider"),
+            "private": storage_cfg.get("private", True),
+            "hf_repo_id": storage_cfg.get("hf_repo_id") or "(auto)",
+            "token_present": bool(os.environ.get(storage_cfg.get("token_env", "HF_TOKEN"))),
+        }
+    _json(out)
 
 
 def _handle(args):
@@ -118,6 +141,7 @@ def _handle(args):
                     campaign.root,
                     runner_status=runner_status,
                     target_free_gb=float(settings.get("target_free_disk_gb", 12)),
+                    storage=campaign.storage,
                 )
                 if actions:
                     snap = collect_health(

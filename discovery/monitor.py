@@ -21,6 +21,8 @@ CUDA_OOM_PATTERNS = (
     re.compile(r"torch\.(?:cuda\.)?OutOfMemoryError", re.IGNORECASE),
     re.compile(r"CUBLAS_STATUS_ALLOC_FAILED", re.IGNORECASE),
     re.compile(r"HIP out of memory", re.IGNORECASE),
+    re.compile(r"RESOURCE_EXHAUSTED.*(?:HBM|TPU|memory)", re.IGNORECASE),
+    re.compile(r"(?:TPU|XLA)\s+out of memory", re.IGNORECASE),
 )
 HOST_OOM_PATTERNS = (
     re.compile(r"\bOutOfMemoryError\b"),
@@ -298,6 +300,7 @@ def cleanup_disk(
     runner_status: dict | None = None,
     target_free_gb: float = 12.0,
     min_age_minutes: float = 30.0,
+    storage=None,
 ) -> list[dict]:
     """Safely reclaim disk space from disposable caches without touching durable campaign state.
 
@@ -343,11 +346,41 @@ def cleanup_disk(
     for job in (runner_status or {}).get("jobs", []):
         if job.get("status") != "succeeded":
             continue
-        ckpt_dir = Path(job.get("job_dir", "")) / "checkpoint"
-        if ckpt_dir.is_dir():
-            freed = _safe_rmtree(ckpt_dir)
-            if freed > 0:
-                actions.append({"action": "clear_succeeded_job_checkpoint", "path": str(ckpt_dir), "freed_gb": freed})
+        job_dir = Path(job.get("job_dir", ""))
+        ckpt_dir = job_dir / "checkpoint"
+        if not ckpt_dir.is_dir():
+            continue
+        has_real_files = any(p.is_file() and p.name != ".hf_offloaded.json" for p in ckpt_dir.rglob("*"))
+        if not has_real_files:
+            continue
+        if (
+            storage is not None
+            and getattr(storage, "enabled", False)
+            and storage.settings.get("offload_on_disk_cleanup", True)
+        ):
+            try:
+                receipt = storage.offload_job_checkpoint(job_dir, job.get("id", job_dir.name), delete_local=True)
+                if receipt:
+                    freed = round(receipt.get("reclaimed_bytes", 0) / (1024 ** 3), 3)
+                    actions.append({
+                        "action": "offload_and_clear_succeeded_job_checkpoint",
+                        "path": str(ckpt_dir),
+                        "repo_id": receipt["repo_id"],
+                        "remote_path": receipt["remote_path"],
+                        "freed_gb": freed,
+                    })
+                    continue
+            except Exception as exc:
+                actions.append({
+                    "action": "hf_offload_failed_kept_local",
+                    "path": str(ckpt_dir),
+                    "error": str(exc),
+                    "freed_gb": 0.0,
+                })
+                continue
+        freed = _safe_rmtree(ckpt_dir)
+        if freed > 0:
+            actions.append({"action": "clear_succeeded_job_checkpoint", "path": str(ckpt_dir), "freed_gb": freed})
 
     # Check if we already met target_free_gb before touching HF model cache
     disks, _ = _disk_stats(root)
@@ -582,6 +615,7 @@ class CampaignMonitor:
         gpu_ids: list[int] | None = None,
         settings: dict | None = None,
         runner=None,
+        storage=None,
         on_critical_disk=None,
         stream=None,
     ):
@@ -589,6 +623,7 @@ class CampaignMonitor:
         self.gpu_ids = gpu_ids
         self.settings = dict(settings or {})
         self.runner = runner
+        self.storage = storage
         self.on_critical_disk = on_critical_disk
         self.stream = stream if stream is not None else sys.stderr
         self.enabled = bool(self.settings.get("enabled", True))
@@ -618,7 +653,12 @@ class CampaignMonitor:
             target_free = float(
                 self.settings.get("target_free_disk_gb", max(12.0, float(self.settings.get("min_free_disk_gb", 5)) + 5.0))
             )
-            actions = cleanup_disk(self.root, runner_status=runner_status, target_free_gb=target_free)
+            actions = cleanup_disk(
+                self.root,
+                runner_status=runner_status,
+                target_free_gb=target_free,
+                storage=self.storage,
+            )
             if actions:
                 snapshot = collect_health(
                     self.root,

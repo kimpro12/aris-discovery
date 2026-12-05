@@ -69,19 +69,63 @@ _EXECUTION_CONTRACT = {
     ),
     "benchmark": (
         "Run comparable warmed representative inputs with the same workload, seed, units and metric definitions. "
-        "Record measured throughput and peak_vram_mb plus the scientific results being compared for equivalence. "
+        "Record measured throughput and peak_vram_mb (or peak_hbm_mb on TPU, with peak_vram_mb set to measured/estimated HBM MB) "
+        "plus the scientific results being compared for equivalence. "
         "Include conditions (sample count, fixture and seed) and throughput_unit to record comparability. "
         "For obvious low-payoff optimization, omit the benchmark and explain why."
     ),
     "gpu_utilization": (
-        "When GPUs are allocated, saturate the target GPU from the first implementation: use "
-        "hardware-native precision (bf16/fp16/TF32 where scientifically safe), cudnn.benchmark=True, "
+        "When CUDA GPUs (including Colab NVIDIA L4 24GB) are allocated, saturate the target GPU from the first implementation: use "
+        "hardware-native precision (bf16/TF32 on L4/Ampere+, fp16 where scientifically safe), cudnn.benchmark=True, "
         "torch.inference_mode(), batched forward/generation sized to 50-80% of free VRAM (SDPA "
         "attention and left-padding for causal LMs), pin_memory=True with non_blocking=True, and "
         "zero per-batch .item()/.cpu()/.numpy() host-device sync stalls inside hot loops."
     ),
-    "preflight": "Use CPU checks where scientifically feasible and minimal GPU checks for CUDA-sensitive behavior.",
+    "preflight": (
+        "Use CPU checks (use_gpu: false) where scientifically feasible so they run locally in seconds at zero remote cost, "
+        "and minimal accelerator checks only when device-specific behavior must be verified."
+    ),
 }
+
+_TPU_V6E1_CONTRACT_SECTION = (
+    "TARGET ACCELERATOR IS GOOGLE CLOUD TPU v6e-1 (Trillium, 32 GB HBM, 918 TFLOPs BF16, 1.6 TB/s, 2x 256x256 MXUs). "
+    "Follow these mandatory TorchTPU correctness and saturation rules: "
+    "(1) Backend & device: import torch and torch_tpu and use device = torch.device('tpu') (with clean fallback to "
+    "torch_xla.core.xla_model.xla_device() ONLY if torch_tpu is absent). NEVER call torch.cuda.* APIs, NEVER use "
+    "bitsandbytes/flash_attn/triton/xformers, and NEVER pass device_map='auto' (use device_map='tpu' or explicit .to(device)). "
+    "(2) Precision: load models in torch.bfloat16 (Trillium MXU native); never use float16 on TPU; perform final scalar metric "
+    "aggregations on CPU in float64 after batched TPU scoring. "
+    "(3) Static shapes & zero recompilation: compile hot forward/scoring/train steps with torch.compile(fn, backend='tpu', dynamic=False), "
+    "bucket sequence lengths to a small fixed power-of-2 set (e.g. 128, 256, 512, 1024, 2048), pad EVERY batch including the final "
+    "partial batch to the exact static (batch_size, bucket_len) with an attention mask and slice away padded rows after transfer, "
+    "prefer batch/hidden/seq dimensions that are multiples of 128/256 for MXU alignment, use static KV-cache (cache_implementation='static') "
+    "for generation, and avoid data-dependent Python branching / boolean indexing / torch.nonzero inside compiled regions (use torch.where). "
+    "(4) Zero sync stalls & HBM saturation: NEVER call .item()/.cpu()/.numpy() per step inside hot loops; accumulate results on TPU or "
+    "transfer once per chunk; size static batch_size to utilize 50-80% of 32 GB HBM without HBM OOM. "
+    "(5) Preflight checks: write CPU-runnable (use_gpu: false) correctness & sanity tests that validate static-shape bucketing, last-batch "
+    "padding/masking equivalence, zero torch.cuda calls in the TPU code path, and exact required_metrics keys so preflight burns 0 Colab units."
+)
+
+_GPU_L4_CONTRACT_SECTION = (
+    "TARGET ACCELERATOR IS COLAB NVIDIA L4 (Ada Lovelace sm_89, 23 GB VRAM, native BF16/TF32/FP8, SDPA). "
+    "Follow these mandatory L4 optimization rules: load models in torch.bfloat16, enable torch.backends.cuda.matmul.allow_tf32=True, "
+    "torch.backends.cudnn.allow_tf32=True, torch.backends.cudnn.benchmark=True, attn_implementation='sdpa', torch.inference_mode(), "
+    "left-padding for causal LMs, batch sizing targeting 50-80% of 23 GB VRAM (free intermediates with del + torch.cuda.empty_cache() "
+    "between arms), pin_memory=True + non_blocking=True transfers, zero per-batch .item()/.cpu()/.numpy() host-device sync stalls, "
+    "and CPU-runnable (use_gpu: false) correctness/sanity preflight checks where feasible so preflight burns 0 Colab units."
+)
+
+
+def execution_contract_for(hardware):
+    """Return an execution contract specialized for local GPU, Colab TPU v6e-1, or Colab L4."""
+    contract = dict(_EXECUTION_CONTRACT)
+    acc_type = (hardware or {}).get("accelerator_type")
+    acc_id = (hardware or {}).get("accelerator_id")
+    if acc_type == "tpu":
+        contract["tpu_v6e1"] = _TPU_V6E1_CONTRACT_SECTION
+    elif acc_id == "gpu_l4":
+        contract["gpu_l4"] = _GPU_L4_CONTRACT_SECTION
+    return contract
 
 
 def _json(value):
@@ -443,11 +487,17 @@ class _Preparation:
             _write(pointer, self.context)
         snapshot = self.folder / "hardware.json"
         if not snapshot.exists():
-            _write(snapshot, detect_hardware())
+            if hasattr(self.runner, "target_hardware"):
+                _write(snapshot, self.runner.target_hardware(self.job))
+            else:
+                _write(snapshot, detect_hardware())
         self.hardware = _read(snapshot)
-        detected_ids = {gpu["index"] for gpu in self.hardware["gpus"]}
-        if set(self.gpus) - detected_ids:
-            raise EngineeringBlocked("A requested GPU was absent from the local NVIDIA device probe")
+        self.is_remote_colab = self.hardware.get("execution_backend") == "colab" or self.runner_config.get("backend") in {"colab", "hybrid"}
+        self.is_tpu = self.hardware.get("accelerator_type") == "tpu"
+        if not self.is_remote_colab:
+            detected_ids = {gpu["index"] for gpu in self.hardware.get("gpus", [])}
+            if set(self.gpus) - detected_ids:
+                raise EngineeringBlocked("A requested GPU was absent from the local NVIDIA device probe")
 
     def _call(self, role, stage, task, payload, *, fresh=False):
         self.before_step()
@@ -468,7 +518,7 @@ class _Preparation:
         response = self._call(
             "executor", f"{label}-{task}", task,
             {"job": self.job, "hardware": self.hardware, "details": details,
-             "execution_contract": _EXECUTION_CONTRACT},
+             "execution_contract": execution_contract_for(self.hardware)},
         )
         if task == "optimize" and response.get("skip") is True:
             return None, str(response.get("rationale", "Provider deferred optimization"))
@@ -521,7 +571,7 @@ class _Preparation:
             payload = {
                 "job": self.job, "bundle": bundle, "source_hash": fingerprint,
                 "hardware": self.hardware, "focus": focus[index], "stage": stage, "version": label,
-                "execution_contract": _EXECUTION_CONTRACT,
+                "execution_contract": execution_contract_for(self.hardware),
                 "line_range_format": "inclusive [first_line, last_line] in a provided source file",
             }
             response = self._call("code_auditor", key, "audit", payload, fresh=True)
@@ -551,6 +601,8 @@ class _Preparation:
             "id": run_id, "script": recipe["script"], "args": recipe["args"],
             "timeout_seconds": timeout, "gpu_ids": self.gpus if recipe["use_gpu"] else [],
         }
+        if not recipe["use_gpu"]:
+            job["target_accelerator"] = "cpu"
         # A checkpoint of the main job belongs to the main recipe.
         job.pop("resume_from", None)
         lock = self.exec_lock if self.exec_lock is not None else contextlib.nullcontext()
@@ -595,7 +647,7 @@ class _Preparation:
         result = self._run_recipe(label, bundle, source, recipe, category="benchmarks")
         metrics = result.get("metrics")
         if result.get("status") != "succeeded" or not _valid_benchmark(
-            metrics, bundle["equivalence_metrics"], bool(self.gpus and recipe["use_gpu"])
+            metrics, bundle["equivalence_metrics"], bool(self.gpus and recipe["use_gpu"] and not self.is_tpu)
         ):
             return None
         return {"metrics": metrics, "elapsed_seconds": result.get("elapsed_seconds")}
