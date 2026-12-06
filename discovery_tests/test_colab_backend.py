@@ -14,6 +14,8 @@ from types import SimpleNamespace
 from discovery.campaign import Campaign
 from discovery.colab_backend import (
     ColabRunner,
+    acceptable_accelerators_for,
+    classify_allocation_error,
     detect_colab_hardware,
     parse_colab_sessions,
     parse_colab_usage,
@@ -21,7 +23,7 @@ from discovery.colab_backend import (
 )
 from discovery.config import load
 from discovery.engineering import execution_contract_for
-from discovery.execution import BudgetExceeded
+from discovery.execution import BudgetExceeded, ExecutionError
 from discovery.hf_storage import HFStorage
 from discovery.monitor import cleanup_disk, diagnose_job_failure
 
@@ -310,6 +312,113 @@ class ColabBackendTests(unittest.TestCase):
         diag = diagnose_job_failure(tpu_job)
         self.assertIsNotNone(diag)
         self.assertEqual(diag["kind"], "cuda_oom")
+
+    def test_allocation_error_classification_and_acceptable_tiers(self):
+        self.assertTrue(classify_allocation_error("HTTP 401 Unauthorized")["permanent"])
+        self.assertTrue(classify_allocation_error("HTTP 403 Forbidden")["permanent"])
+        self.assertTrue(classify_allocation_error("anything", balance=0.0)["permanent"])
+        self.assertEqual(classify_allocation_error("HTTP 429 Too Many Requests Retry-After: 90")["retry_after"], 90.0)
+        self.assertTrue(classify_allocation_error("ReadTimeout: timed out")["is_timeout"])
+        self.assertFalse(classify_allocation_error("HTTP 503 Service Unavailable")["permanent"])
+        self.assertFalse(classify_allocation_error("HTTP 400 Bad Request: capacity unavailable")["permanent"])
+        self.assertTrue(classify_allocation_error("HTTP 400 Bad Request: malformed parameter")["permanent"])
+
+        cfg = {"accelerators": ["tpu_v6e1", "gpu_l4", "gpu_a100", "gpu_h100"]}
+        self.assertEqual(acceptable_accelerators_for("tpu_v6e1", cfg), ["tpu_v6e1"])
+        self.assertEqual(acceptable_accelerators_for("gpu_l4", cfg), ["gpu_l4", "gpu_a100", "gpu_h100"])
+        self.assertEqual(acceptable_accelerators_for("gpu_a100", cfg), ["gpu_a100", "gpu_h100"])
+
+    def test_adaptive_backoff_reconciliation_wrong_hw_and_permanent_stop(self):
+        slept = []
+        now = [0.0]
+
+        def fake_sleep(sec):
+            slept.append(round(sec, 2))
+            now[0] += sec
+
+        # Scenario 1: 503 -> 429 (default 1800s) -> wrong HW (T4 released!) -> timeout reconciled to V6E1!
+        events = [
+            ("new", 1, "", "Backend returned HTTP 503 Service Unavailable"),
+            ("new", 1, "", "HTTP 429 Too Many Requests"),
+            ("new", 0, "[colab] Session READY.\n", ""),  # wrong HW (T4)
+            ("new", 1, "", "Allocation request for V6E1 timed out"),  # reconciled via sessions!
+        ]
+        stop_calls = []
+        sess_state = {"after_wrong": False, "after_timeout": False}
+
+        def fake_cli(cmd, timeout=None, env=None):
+            sub = cmd[4]
+            if sub == "usage":
+                return subprocess.CompletedProcess(cmd, 0, "Current balance: 999.00 compute units\n", "")
+            if sub == "sessions":
+                if sess_state["after_timeout"]:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, "[v6e-sess] m-s-1 | Hardware: V6E1 | Shape: Standard | Variant: TPU\n", ""
+                    )
+                if sess_state["after_wrong"]:
+                    sess_state["after_wrong"] = False
+                    return subprocess.CompletedProcess(
+                        cmd, 0, "[v6e-sess] m-s-bad | Hardware: T4 | Shape: Standard | Variant: GPU\n", ""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, "[colab] No active sessions found on server.\n", "")
+            if sub == "stop":
+                stop_calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "[colab] Session terminated.\n", "")
+            if sub == "new":
+                _, rc, out, err = events.pop(0)
+                if rc == 0:
+                    sess_state["after_wrong"] = True
+                elif "timed out" in err:
+                    sess_state["after_timeout"] = True
+                return subprocess.CompletedProcess(cmd, rc, out, err)
+            raise AssertionError(cmd)
+
+        runner = ColabRunner(
+            self.root / "exec_retry",
+            {"backend": "colab", "gpu_ids": [0]},
+            colab_cfg={
+                "accelerators": ["tpu_v6e1"],
+                "retry_initial_delay_seconds": 180,
+                "retry_backoff_multiplier": 1.5,
+                "retry_max_delay_seconds": 1200,
+                "retry_jitter_fraction": 0.2,
+                "retry_max_total_seconds": 86400,
+                "rate_limit_default_wait_seconds": 1800,
+            },
+            cli_runner=fake_cli,
+            sleep_fn=fake_sleep,
+            rand_fn=lambda lo, hi: 1.0,  # deterministic 1.0 jitter for exact schedule check
+            clock_fn=lambda: now[0],
+        )
+        sname, acc, owned, attempts = runner.allocate_session("v6e-sess", "tpu_v6e1")
+        self.assertEqual((sname, acc, owned), ("v6e-sess", "tpu_v6e1", True))
+        self.assertEqual(slept, [180.0, 1800.0, 270.0])  # 3.0m (503), 30.0m (429), 4.5m (wrong HW)
+        self.assertEqual(len(stop_calls), 1)  # wrong T4 was released immediately!
+        self.assertEqual([a["kind"] for a in attempts], ["server_5xx", "rate_limited", "wrong_hardware", "timeout"])
+
+        # Scenario 2: Permanent 403 stops immediately with 0 sleeps!
+        slept2 = []
+
+        def auth_fail_cli(cmd, timeout=None, env=None):
+            sub = cmd[4]
+            if sub == "usage":
+                return subprocess.CompletedProcess(cmd, 0, "Current balance: 999.00 compute units\n", "")
+            if sub == "sessions":
+                return subprocess.CompletedProcess(cmd, 0, "[colab] No active sessions found on server.\n", "")
+            if sub == "new":
+                return subprocess.CompletedProcess(cmd, 1, "", "HTTP 403 Forbidden")
+            raise AssertionError(cmd)
+
+        runner2 = ColabRunner(
+            self.root / "exec_auth",
+            {"backend": "colab", "gpu_ids": [0]},
+            colab_cfg={"accelerators": ["tpu_v6e1"]},
+            cli_runner=auth_fail_cli,
+            sleep_fn=slept2.append,
+        )
+        with self.assertRaisesRegex(ExecutionError, "Permanent Colab allocation error"):
+            runner2.allocate_session("v6e-auth", "tpu_v6e1")
+        self.assertEqual(slept2, [])
 
 
 if __name__ == "__main__":

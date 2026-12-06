@@ -55,6 +55,8 @@ def load(path):
                     "max_total", "max_hypothesis", "max_round_gpu", "equivalence_",
                     "min_free_disk", "target_free_disk", "min_estimated_gpu_hours",
                     "max_high_blocking_cycles", "l4_max_estimated_gpu_hours", "assign_retries",
+                    "retry_initial_delay", "retry_max_delay", "retry_jitter", "retry_max_total",
+                    "rate_limit_default_wait",
                 ))
                 number(value, field, lower=0 if zero_allowed else 1, integer=type(example) is int)
             elif type(value) is not type(example):

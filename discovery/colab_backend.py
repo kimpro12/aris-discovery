@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import math
 import os
+import random
 import re
 import shutil
 import sqlite3
@@ -122,6 +124,148 @@ _SESSION_LINE_RE = re.compile(
     r"^\[([^\]]+)\]\s+(\S+)\s+\|\s+Hardware:\s*([^|]+)\|\s+Shape:\s*([^|]+)\|\s+Variant:\s*(\S+)",
     re.IGNORECASE,
 )
+_RETRY_AFTER_RE = re.compile(r"Retry-After\s*[:=]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_AUTH_ERROR_RE = re.compile(
+    r"\b(?:401|403|unauthorized|forbidden|permission denied|invalid_grant|access denied)\b|"
+    r"failed to obtain valid adc|not authenticated",
+    re.IGNORECASE,
+)
+_QUOTA_ERROR_RE = re.compile(
+    r"\b(?:412|toomanyassignmentserror|quota exceeded|insufficient compute units|"
+    r"out of compute units|no compute units|balance is 0)\b",
+    re.IGNORECASE,
+)
+_RATE_LIMIT_RE = re.compile(r"\b(?:429|too many requests|rate[- ]?limit)\b", re.IGNORECASE)
+_TIMEOUT_RE = re.compile(
+    r"\b(?:timed out|timeout|readtimeout|connecttimeout|connectionerror|"
+    r"connection aborted|connection reset)\b",
+    re.IGNORECASE,
+)
+_SERVER_5XX_RE = re.compile(
+    r"\b(?:500|502|503|504|service unavailable|bad gateway|internal server error|gateway timeout)\b",
+    re.IGNORECASE,
+)
+_HTTP_400_RE = re.compile(r"\b(?:http\s*400|400\s+bad request|bad request)\b", re.IGNORECASE)
+_RESOURCE_400_RE = re.compile(
+    r"\b(?:capacity|unavailable|exhausted|no available|resource|overloaded|busy|slot)\b",
+    re.IGNORECASE,
+)
+_GLOBAL_ALLOC_LOCK = threading.Lock()
+
+
+def classify_allocation_error(text: str, *, returncode: int = 1, balance: float | None = None) -> dict:
+    """Classify a Colab allocation error into permanent, rate-limited, timeout, 5xx, or retryable."""
+    msg = (text or "").strip()
+    if balance is not None and balance <= 0:
+        return {
+            "kind": "quota_exhausted",
+            "permanent": True,
+            "is_rate_limited": False,
+            "is_timeout": False,
+            "retry_after": None,
+            "detail": f"Compute unit balance exhausted ({balance})",
+        }
+    if _AUTH_ERROR_RE.search(msg):
+        return {
+            "kind": "auth_error",
+            "permanent": True,
+            "is_rate_limited": False,
+            "is_timeout": False,
+            "retry_after": None,
+            "detail": msg[-300:],
+        }
+    if _QUOTA_ERROR_RE.search(msg):
+        return {
+            "kind": "quota_exhausted",
+            "permanent": True,
+            "is_rate_limited": False,
+            "is_timeout": False,
+            "retry_after": None,
+            "detail": msg[-300:],
+        }
+    if _RATE_LIMIT_RE.search(msg):
+        m = _RETRY_AFTER_RE.search(msg)
+        retry_after = float(m.group(1)) if m else None
+        return {
+            "kind": "rate_limited",
+            "permanent": False,
+            "is_rate_limited": True,
+            "is_timeout": False,
+            "retry_after": retry_after,
+            "detail": msg[-300:],
+        }
+    if _TIMEOUT_RE.search(msg):
+        return {
+            "kind": "timeout",
+            "permanent": False,
+            "is_rate_limited": False,
+            "is_timeout": True,
+            "retry_after": None,
+            "detail": msg[-300:],
+        }
+    if _SERVER_5XX_RE.search(msg):
+        return {
+            "kind": "server_5xx",
+            "permanent": False,
+            "is_rate_limited": False,
+            "is_timeout": False,
+            "retry_after": None,
+            "detail": msg[-300:],
+        }
+    if _HTTP_400_RE.search(msg):
+        retryable = bool(_RESOURCE_400_RE.search(msg))
+        return {
+            "kind": "unavailable_400" if retryable else "bad_request",
+            "permanent": not retryable,
+            "is_rate_limited": False,
+            "is_timeout": False,
+            "retry_after": None,
+            "detail": msg[-300:],
+        }
+    return {
+        "kind": "unavailable",
+        "permanent": False,
+        "is_rate_limited": False,
+        "is_timeout": False,
+        "retry_after": None,
+        "detail": msg[-300:] or f"returncode={returncode}",
+    }
+
+
+def acceptable_accelerators_for(target: str, colab_cfg: dict | None = None) -> list[str]:
+    """Return ordered acceptable Colab accelerators compatible with the job's target architecture."""
+    cfg = colab_cfg or {}
+    enabled = [a for a in cfg.get("accelerators", ["tpu_v6e1", "gpu_l4"]) if a in COLAB_ACCELERATORS]
+    if target not in COLAB_ACCELERATORS:
+        return [target]
+    kind = COLAB_ACCELERATORS[target]["kind"]
+    if kind == "tpu":
+        # TPU code (TorchTPU / static shapes) must strictly stay on matching TPU targets.
+        tpu_order = cfg.get("tpu_acceptable_accelerators")
+        if isinstance(tpu_order, list) and tpu_order:
+            out = [a for a in tpu_order if a in COLAB_ACCELERATORS and COLAB_ACCELERATORS[a]["kind"] == "tpu"]
+            if out:
+                return out
+        return [target]
+    # For CUDA GPU jobs, allow upgrading to larger enabled GPUs if target tier is congested.
+    tier_map = {
+        "gpu_t4": ("gpu_t4", "gpu_l4", "gpu_a100", "gpu_h100"),
+        "gpu_l4": ("gpu_l4", "gpu_a100", "gpu_h100"),
+        "gpu_a100": ("gpu_a100", "gpu_h100"),
+        "gpu_h100": ("gpu_h100",),
+    }
+    candidates = [a for a in tier_map.get(target, (target,)) if a in enabled]
+    return candidates or [target]
+
+
+def session_matches_accelerator(session: dict, accelerator: str) -> bool:
+    """Verify whether a parsed `colab sessions` entry matches the requested Colab accelerator."""
+    spec = COLAB_ACCELERATORS.get(accelerator)
+    if not spec or not isinstance(session, dict):
+        return False
+    hw = str(session.get("hardware", "")).upper()
+    var = str(session.get("variant", "")).upper()
+    return var == spec["variant"].upper() and spec["cli_value"].upper() in hw
 
 
 def detect_colab_hardware(accelerator: str) -> dict:
@@ -515,7 +659,18 @@ def _safe_extract_tar(archive: Path, target_dir: Path) -> None:
 class ColabRunner:
     """Budgeted Colab CLI runner supporting TPU v6e-1, NVIDIA L4, and local VPS CPU jobs."""
 
-    def __init__(self, root, limits, *, colab_cfg=None, storage=None, cli_runner=None):
+    def __init__(
+        self,
+        root,
+        limits,
+        *,
+        colab_cfg=None,
+        storage=None,
+        cli_runner=None,
+        sleep_fn=None,
+        rand_fn=None,
+        clock_fn=None,
+    ):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.database = self.root / "execution.sqlite3"
@@ -523,6 +678,9 @@ class ColabRunner:
         self.colab_cfg = dict(colab_cfg or {})
         self.storage = storage
         self._cli_runner = cli_runner
+        self._sleep = sleep_fn or time.sleep
+        self._rand = rand_fn or random.uniform
+        self._clock = clock_fn or time.monotonic
         self.backend_mode = str(self.limits.get("backend", "colab"))
         self.gpus = list(self.limits.get("gpu_ids", [0]))
         self.parallel = int(self.limits.get("max_parallel_jobs", 1))
@@ -542,8 +700,14 @@ class ColabRunner:
         self.session_config_path = self.root / "colab_sessions.json"
         self.auto_stop_after_job = bool(self.colab_cfg.get("auto_stop_after_job", True))
         self.attach_existing_session = bool(self.colab_cfg.get("attach_existing_session", True))
-        self.request_timeout = int(self.colab_cfg.get("request_timeout_seconds", 240))
-        self.assign_retries = int(self.colab_cfg.get("assign_retries", 2))
+        self.request_timeout = int(self.colab_cfg.get("request_timeout_seconds", 120))
+        self.assign_retries = int(self.colab_cfg.get("assign_retries", 0))
+        self.retry_initial_delay = float(self.colab_cfg.get("retry_initial_delay_seconds", 180))
+        self.retry_backoff_multiplier = float(self.colab_cfg.get("retry_backoff_multiplier", 1.5))
+        self.retry_max_delay = float(self.colab_cfg.get("retry_max_delay_seconds", 1200))
+        self.retry_jitter = float(self.colab_cfg.get("retry_jitter_fraction", 0.2))
+        self.retry_max_total = float(self.colab_cfg.get("retry_max_total_seconds", 86400))
+        self.rate_limit_wait = float(self.colab_cfg.get("rate_limit_default_wait_seconds", 1800))
         self._active_sessions: dict[str, str] = {}
         self._lock = threading.Lock()
 
@@ -686,18 +850,190 @@ class ColabRunner:
                     totals["round"][bucket] += amount
         return totals
 
-    def _find_reusable_session(self, accelerator: str) -> str | None:
+    def _find_reusable_session(self, acceptable: list[str]) -> tuple[str, str] | None:
         if not self.attach_existing_session:
             return None
-        acc_spec = COLAB_ACCELERATORS[accelerator]
-        want_hw = acc_spec["cli_value"].upper()
-        want_var = acc_spec["variant"].upper()
         for sess in self.list_sessions():
-            hw = sess.get("hardware", "").upper()
-            var = sess.get("variant", "").upper()
-            if var == want_var and want_hw in hw:
-                return sess["name"]
+            for acc in acceptable:
+                if session_matches_accelerator(sess, acc):
+                    return sess["name"], acc
         return None
+
+    def _is_emergency_stopped(self) -> bool:
+        try:
+            with contextlib.closing(_connect(self.database)) as db:
+                row = db.execute("SELECT value FROM controls WHERE name='stopped'").fetchone()
+                return bool(row and row[0])
+        except Exception:
+            return False
+
+    def _reconcile_session_after_timeout(
+        self,
+        session_name: str,
+        acceptable: list[str],
+    ) -> tuple[str, str, bool] | None:
+        """Check `colab sessions` after a read/connection timeout to recover or release assigned VMs."""
+        sessions = self.list_sessions()
+        for sess in sessions:
+            if sess["name"] == session_name:
+                for acc in acceptable:
+                    if session_matches_accelerator(sess, acc):
+                        return sess["name"], acc, True
+                # Wrong hardware was assigned for our session; release immediately!
+                self._stop_session(sess["name"])
+                return None
+        if self.attach_existing_session:
+            for sess in sessions:
+                for acc in acceptable:
+                    if session_matches_accelerator(sess, acc):
+                        return sess["name"], acc, False
+        return None
+
+    def allocate_session(
+        self,
+        session_name: str,
+        target_accelerator: str,
+        *,
+        acceptable: list[str] | None = None,
+        log_path: Path | None = None,
+    ) -> tuple[str, str, bool, list[dict]]:
+        """Allocate or attach a verified Colab runtime using adaptive exponential backoff + jitter.
+
+        Guarantees at most 1 concurrent allocation request across threads/processes, reconciles
+        existing sessions on timeout, verifies assigned hardware (releasing wrong hardware
+        immediately), and stops permanently on 401/403/quota/bad-400 errors.
+        """
+        candidates = list(acceptable or acceptable_accelerators_for(target_accelerator, self.colab_cfg))
+        delay = max(0.0, float(self.retry_initial_delay))
+        max_delay = max(delay, float(self.retry_max_delay))
+        multiplier = max(1.0, float(self.retry_backoff_multiplier))
+        jitter_frac = min(0.95, max(0.0, float(self.retry_jitter)))
+        max_total = max(0.0, float(self.retry_max_total))
+        rate_wait_default = max(0.0, float(self.rate_limit_wait))
+
+        start_ts = self._clock()
+        attempts: list[dict] = []
+        lock_file = self.root / "colab_alloc.lock"
+
+        def _log(msg: str) -> None:
+            if log_path is not None:
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"[colab-alloc] {msg}\n")
+
+        attempt_idx = 0
+        while True:
+            if self._is_emergency_stopped():
+                raise ExecutionError("Emergency stop is set during Colab allocation retry")
+
+            usage_now = self.query_usage()
+            balance_now = usage_now.get("balance")
+            if balance_now is not None and balance_now <= 0:
+                raise ExecutionError(f"Colab compute units exhausted (balance={balance_now})")
+
+            reused = self._find_reusable_session(candidates)
+            if reused is not None:
+                sname, matched_acc = reused
+                _log(f"Reusing active Colab session '{sname}' verified as {matched_acc}")
+                return sname, matched_acc, False, attempts
+
+            candidate = candidates[attempt_idx % len(candidates)]
+            acc_spec = COLAB_ACCELERATORS[candidate]
+            attempt_idx += 1
+
+            with _GLOBAL_ALLOC_LOCK:
+                with lock_file.open("a") as lfh:
+                    fcntl.flock(lfh, fcntl.LOCK_EX)
+                    try:
+                        try:
+                            new_proc = self._run_cli(
+                                ["new", "-s", session_name, acc_spec["cli_flag"], acc_spec["cli_value"]],
+                                timeout=self.request_timeout + 30,
+                            )
+                            rc = new_proc.returncode
+                            out_text = ((new_proc.stderr or "") + "\n" + (new_proc.stdout or "")).strip()
+                        except subprocess.TimeoutExpired as exc:
+                            rc = -1
+                            out_text = f"TimeoutExpired: {exc}"
+                    finally:
+                        fcntl.flock(lfh, fcntl.LOCK_UN)
+
+            if rc == 0:
+                # Verify assigned hardware via `colab sessions` (release immediately if mismatched!).
+                sessions = self.list_sessions()
+                matched_session = next((s for s in sessions if s["name"] == session_name), None)
+                if matched_session is not None:
+                    verified_acc = next(
+                        (a for a in candidates if session_matches_accelerator(matched_session, a)),
+                        None,
+                    )
+                    if verified_acc is None:
+                        _log(
+                            f"Attempt {attempt_idx}: got wrong hardware {matched_session['hardware']} "
+                            f"({matched_session['variant']}); releasing '{session_name}'"
+                        )
+                        self._stop_session(session_name)
+                        attempts.append(
+                            {"attempt": attempt_idx, "candidate": candidate, "kind": "wrong_hardware"}
+                        )
+                    else:
+                        attempts.append(
+                            {"attempt": attempt_idx, "candidate": verified_acc, "kind": "allocated"}
+                        )
+                        _log(f"Attempt {attempt_idx}: allocated and verified {verified_acc} ('{session_name}')")
+                        return session_name, verified_acc, True, attempts
+                else:
+                    attempts.append({"attempt": attempt_idx, "candidate": candidate, "kind": "allocated"})
+                    _log(f"Attempt {attempt_idx}: allocated {candidate} ('{session_name}')")
+                    return session_name, candidate, True, attempts
+            else:
+                info = classify_allocation_error(out_text, returncode=rc, balance=balance_now)
+                attempts.append(
+                    {"attempt": attempt_idx, "candidate": candidate, "kind": info["kind"], "detail": info["detail"]}
+                )
+                _log(f"Attempt {attempt_idx} ({candidate}) -> {info['kind']}: {info['detail']}")
+
+                if info["permanent"]:
+                    raise ExecutionError(
+                        f"Permanent Colab allocation error ({info['kind']}) for {candidate}: {info['detail']}"
+                    )
+                if info["is_timeout"]:
+                    reconciled = self._reconcile_session_after_timeout(session_name, candidates)
+                    if reconciled is not None:
+                        r_name, r_acc, r_owned = reconciled
+                        _log(f"Reconciled existing runtime '{r_name}' ({r_acc}) after timeout")
+                        return r_name, r_acc, r_owned, attempts
+
+                elapsed = self._clock() - start_ts
+                remaining = max_total - elapsed
+                if remaining <= 0:
+                    raise ExecutionError(
+                        f"Failed to allocate Colab {target_accelerator} after {attempt_idx} attempts "
+                        f"({elapsed:.0f}s): last={info['kind']}"
+                    )
+
+                if info["is_rate_limited"]:
+                    sleep_for = min(remaining, float(info["retry_after"] or rate_wait_default))
+                    _log(f"Rate limited (HTTP 429); sleeping {sleep_for:.1f}s")
+                    self._sleep(sleep_for)
+                    continue
+
+                jitter_mult = self._rand(1.0 - jitter_frac, 1.0 + jitter_frac)
+                sleep_for = min(remaining, max(0.0, delay * jitter_mult))
+                _log(f"Backing off {sleep_for:.1f}s (base={delay:.1f}s, jitter={jitter_mult:.3f})")
+                self._sleep(sleep_for)
+                delay = min(delay * multiplier, max_delay)
+                continue
+
+            # Wrong-hardware path falls through here to backoff cleanly.
+            elapsed = self._clock() - start_ts
+            remaining = max_total - elapsed
+            if remaining <= 0:
+                raise ExecutionError(
+                    f"Failed to obtain verified Colab {target_accelerator} within {max_total:.0f}s"
+                )
+            jitter_mult = self._rand(1.0 - jitter_frac, 1.0 + jitter_frac)
+            self._sleep(min(remaining, max(0.0, delay * jitter_mult)))
+            delay = min(delay * multiplier, max_delay)
 
     def _packages_for(self, accelerator: str) -> list[str]:
         if accelerator.startswith("tpu"):
@@ -775,11 +1111,10 @@ class ColabRunner:
 
         usage_before = self.query_usage()
         balance_before = usage_before.get("balance")
-        acc_spec = COLAB_ACCELERATORS[accelerator]
-        reused = self._find_reusable_session(accelerator)
-        owned_session = reused is None
+        owned_session = False
         session_created = False
-        active_session = reused or session_name
+        active_session = session_name
+        allocated_accelerator = accelerator
         started = time.monotonic()
 
         status = "failed"
@@ -790,22 +1125,19 @@ class ColabRunner:
         timed_out = False
 
         try:
-            if owned_session:
-                new_proc = self._run_cli(
-                    ["new", "-s", active_session, acc_spec["cli_flag"], acc_spec["cli_value"]],
-                    timeout=self.request_timeout + 60,
-                )
-                if new_proc.returncode != 0:
-                    err_text = ((new_proc.stderr or "") + "\n" + (new_proc.stdout or "")).strip()
-                    (job_dir / "worker.log").write_text(err_text + "\n", encoding="utf-8")
-                    raise ExecutionError(
-                        f"Failed to provision Colab {accelerator} ({acc_spec['cli_value']}): {err_text[-600:]}"
-                    )
-                session_created = True
+            active_session, allocated_accelerator, owned_session, _alloc_log = self.allocate_session(
+                session_name,
+                accelerator,
+                log_path=job_dir / "worker.log",
+            )
+            session_created = owned_session
             with self._lock:
                 self._active_sessions[job_id] = active_session
             with _transaction(self.database) as db:
-                db.execute("UPDATE jobs SET status='running', session_name=? WHERE id=?", (active_session, job_id))
+                db.execute(
+                    "UPDATE jobs SET status='running', accelerator=?, session_name=? WHERE id=?",
+                    (allocated_accelerator, active_session, job_id),
+                )
 
             remote_dir = f"/content/aris_jobs/{re.sub(r'[^a-zA-Z0-9_.-]', '_', job_id)}"
             with tempfile.TemporaryDirectory(prefix="aris-colab-stage-") as tmp:
@@ -830,9 +1162,9 @@ class ColabRunner:
                         script_rel=spec["script_rel"],
                         args=spec["args"],
                         timeout_seconds=spec["timeout_seconds"],
-                        accelerator=accelerator,
-                        packages=self._packages_for(accelerator),
-                        install_torch_tpu=accelerator.startswith("tpu"),
+                        accelerator=allocated_accelerator,
+                        packages=self._packages_for(allocated_accelerator),
+                        install_torch_tpu=allocated_accelerator.startswith("tpu"),
                     ),
                     encoding="utf-8",
                 )
@@ -846,7 +1178,7 @@ class ColabRunner:
                     "--env",
                     f"RESEARCH_JOB_ID={job_id}",
                     "--env",
-                    f"RESEARCH_ACCELERATOR={accelerator}",
+                    f"RESEARCH_ACCELERATOR={allocated_accelerator}",
                 ]
                 hf_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
                 if hf_token:
@@ -889,10 +1221,10 @@ class ColabRunner:
 
             if timed_out:
                 status = "timed_out"
-                message = f"Colab {accelerator} job exceeded timeout ({spec['timeout_seconds']}s)"
+                message = f"Colab {allocated_accelerator} job exceeded timeout ({spec['timeout_seconds']}s)"
             elif returncode != 0:
                 status = "failed"
-                message = f"Colab {accelerator} process exited with code {returncode}"
+                message = f"Colab {allocated_accelerator} process exited with code {returncode}"
             else:
                 parsed, err = _read_metrics(job_dir / "result.json")
                 if err is not None:
@@ -904,7 +1236,7 @@ class ColabRunner:
                 else:
                     status = "succeeded"
                     metrics = parsed
-                    message = f"Completed on Colab {accelerator}"
+                    message = f"Completed on Colab {allocated_accelerator}"
 
             # Optionally sync durable checkpoints to private HF Dataset storage.
             if (
@@ -943,7 +1275,7 @@ class ColabRunner:
             "id": job_id,
             "status": status,
             "backend": "colab",
-            "accelerator": accelerator,
+            "accelerator": allocated_accelerator,
             "job_dir": str(job_dir),
             "elapsed_seconds": elapsed,
             "billed_gpu_hours": round(billed_hours, 6),

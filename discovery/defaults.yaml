@@ -65,8 +65,14 @@ colab:
   max_total_compute_units: 800
   auto_stop_after_job: true
   attach_existing_session: true
-  request_timeout_seconds: 240
-  assign_retries: 2
+  request_timeout_seconds: 120
+  assign_retries: 0
+  retry_initial_delay_seconds: 180
+  retry_backoff_multiplier: 1.5
+  retry_max_delay_seconds: 1200
+  retry_jitter_fraction: 0.2
+  retry_max_total_seconds: 86400
+  rate_limit_default_wait_seconds: 1800
   tpu_packages: [transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
   l4_packages: [transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
 storage:
