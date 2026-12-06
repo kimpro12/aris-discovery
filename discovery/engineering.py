@@ -134,7 +134,11 @@ _GPU_T4_CONTRACT_SECTION = (
     "(3) Throughput & memory hygiene: use torch.inference_mode(), torch.backends.cudnn.benchmark=True, attn_implementation='sdpa', "
     "left-padding for causal LMs, batch sizes targeting 50-75% of 15 GB VRAM, del model + gc.collect() + torch.cuda.empty_cache() "
     "between models/arms, zero per-batch .item()/.cpu()/.numpy() host-device sync stalls, and CPU-only (use_gpu: false) preflight checks "
-    "whenever feasible so preflight runs locally on VPS at 0 Colab compute units."
+    "whenever feasible so preflight runs locally on VPS at 0 Colab compute units. "
+    "(4) Hidden-state probing & long prompts on 7B: NEVER call model(..., output_hidden_states=True) over long prompts on 15.3 GB T4 "
+    "(materializing all 28+ layer tensors simultaneously causes CUDA OOM); instead register forward hooks on ONLY the target layers, "
+    "immediately slice the needed token position(s), and .detach().cpu() inside the hook, and ALWAYS run a representative worst-case-length "
+    "batch-size probe (falling back down to batch_size=2 or 1) before running the full sweep."
 )
 
 

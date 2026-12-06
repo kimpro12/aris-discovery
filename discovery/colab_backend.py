@@ -715,6 +715,7 @@ class ColabRunner:
         self.rate_limit_wait = float(self.colab_cfg.get("rate_limit_default_wait_seconds", 1800))
         self._active_sessions: dict[str, str] = {}
         self._lock = threading.Lock()
+        self._gpu_semaphore = threading.BoundedSemaphore(max(1, self.parallel))
 
         # Local CPU runner handles CPU-only jobs & CPU preflight checks at 0 compute units.
         cpu_limits = dict(self.limits)
@@ -809,8 +810,15 @@ class ColabRunner:
         return []
 
     def _stop_session(self, session_name: str) -> None:
+        lock_file = self.root / "colab_alloc.lock"
         try:
-            self._run_cli(["stop", "-s", session_name], timeout=60)
+            with _GLOBAL_ALLOC_LOCK:
+                with lock_file.open("a") as lfh:
+                    fcntl.flock(lfh, fcntl.LOCK_EX)
+                    try:
+                        self._run_cli(["stop", "-s", session_name], timeout=60)
+                    finally:
+                        fcntl.flock(lfh, fcntl.LOCK_UN)
         except (OSError, subprocess.SubprocessError):
             pass
 
@@ -869,13 +877,24 @@ class ColabRunner:
                     totals["round"][bucket] += amount
         return totals
 
-    def _find_reusable_session(self, acceptable: list[str]) -> tuple[str, str] | None:
+    def _claimed_session_names(self) -> set[str]:
+        with self._lock:
+            return set(self._active_sessions.values())
+
+    def _find_reusable_session(self, acceptable: list[str], *, job_id: str | None = None) -> tuple[str, str] | None:
         if not self.attach_existing_session:
             return None
-        for sess in self.list_sessions():
-            for acc in acceptable:
-                if session_matches_accelerator(sess, acc):
-                    return sess["name"], acc
+        sessions = self.list_sessions()
+        with self._lock:
+            claimed = set(self._active_sessions.values())
+            for sess in sessions:
+                if sess["name"] in claimed:
+                    continue
+                for acc in acceptable:
+                    if session_matches_accelerator(sess, acc):
+                        if job_id is not None:
+                            self._active_sessions[job_id] = sess["name"]
+                        return sess["name"], acc
         return None
 
     def _is_emergency_stopped(self) -> bool:
@@ -890,6 +909,8 @@ class ColabRunner:
         self,
         session_name: str,
         acceptable: list[str],
+        *,
+        job_id: str | None = None,
     ) -> tuple[str, str, bool] | None:
         """Check `colab sessions` after a read/connection timeout to recover or release assigned VMs."""
         sessions = self.list_sessions()
@@ -897,15 +918,24 @@ class ColabRunner:
             if sess["name"] == session_name:
                 for acc in acceptable:
                     if session_matches_accelerator(sess, acc):
+                        if job_id is not None:
+                            with self._lock:
+                                self._active_sessions[job_id] = sess["name"]
                         return sess["name"], acc, True
                 # Wrong hardware was assigned for our session; release immediately!
                 self._stop_session(sess["name"])
                 return None
         if self.attach_existing_session:
-            for sess in sessions:
-                for acc in acceptable:
-                    if session_matches_accelerator(sess, acc):
-                        return sess["name"], acc, False
+            with self._lock:
+                claimed = set(self._active_sessions.values())
+                for sess in sessions:
+                    if sess["name"] in claimed:
+                        continue
+                    for acc in acceptable:
+                        if session_matches_accelerator(sess, acc):
+                            if job_id is not None:
+                                self._active_sessions[job_id] = sess["name"]
+                            return sess["name"], acc, False
         return None
 
     def allocate_session(
@@ -915,6 +945,7 @@ class ColabRunner:
         *,
         acceptable: list[str] | None = None,
         log_path: Path | None = None,
+        job_id: str | None = None,
     ) -> tuple[str, str, bool, list[dict]]:
         """Allocate or attach a verified Colab runtime using adaptive exponential backoff + jitter.
 
@@ -949,7 +980,7 @@ class ColabRunner:
             if balance_now is not None and balance_now <= 0:
                 raise ExecutionError(f"Colab compute units exhausted (balance={balance_now})")
 
-            reused = self._find_reusable_session(candidates)
+            reused = self._find_reusable_session(candidates, job_id=job_id)
             if reused is not None:
                 sname, matched_acc = reused
                 _log(f"Reusing active Colab session '{sname}' verified as {matched_acc}")
@@ -958,6 +989,12 @@ class ColabRunner:
             candidate = candidates[attempt_idx % len(candidates)]
             acc_spec = COLAB_ACCELERATORS[candidate]
             attempt_idx += 1
+
+            # Pre-claim our dedicated session_name BEFORE calling `colab new` so no concurrent
+            # worker can ever see and steal this session during allocation/verification.
+            if job_id is not None:
+                with self._lock:
+                    self._active_sessions[job_id] = session_name
 
             with _GLOBAL_ALLOC_LOCK:
                 with lock_file.open("a") as lfh:
@@ -994,6 +1031,9 @@ class ColabRunner:
                             f"({matched_session['variant']}); releasing '{session_name}'"
                         )
                         self._stop_session(session_name)
+                        if job_id is not None:
+                            with self._lock:
+                                self._active_sessions.pop(job_id, None)
                         attempts.append(
                             {"attempt": attempt_idx, "candidate": candidate, "kind": "wrong_hardware"}
                         )
@@ -1008,6 +1048,9 @@ class ColabRunner:
                     _log(f"Attempt {attempt_idx}: allocated {candidate} ('{session_name}')")
                     return session_name, candidate, True, attempts
             else:
+                if job_id is not None:
+                    with self._lock:
+                        self._active_sessions.pop(job_id, None)
                 info = classify_allocation_error(out_text, returncode=rc, balance=balance_now)
                 attempts.append(
                     {"attempt": attempt_idx, "candidate": candidate, "kind": info["kind"], "detail": info["detail"]}
@@ -1019,7 +1062,7 @@ class ColabRunner:
                         f"Permanent Colab allocation error ({info['kind']}) for {candidate}: {info['detail']}"
                     )
                 if info["is_timeout"]:
-                    reconciled = self._reconcile_session_after_timeout(session_name, candidates)
+                    reconciled = self._reconcile_session_after_timeout(session_name, candidates, job_id=job_id)
                     if reconciled is not None:
                         r_name, r_acc, r_owned = reconciled
                         _log(f"Reconciled existing runtime '{r_name}' ({r_acc}) after timeout")
@@ -1153,11 +1196,15 @@ class ColabRunner:
         returncode = 1
         timed_out = False
 
+        semaphore_acquired = False
         try:
+            self._gpu_semaphore.acquire()
+            semaphore_acquired = True
             active_session, allocated_accelerator, owned_session, _alloc_log = self.allocate_session(
                 session_name,
                 accelerator,
                 log_path=job_dir / "worker.log",
+                job_id=job_id,
             )
             session_created = owned_session
             if owned_session and self.kernel_warmup_seconds > 0:
@@ -1299,10 +1346,14 @@ class ColabRunner:
             status = "timed_out"
             message = f"Colab CLI invocation timed out after {spec['timeout_seconds']}s"
         finally:
-            with self._lock:
-                self._active_sessions.pop(job_id, None)
-            if owned_session and session_created and self.auto_stop_after_job:
-                self._stop_session(active_session)
+            try:
+                if owned_session and session_created and self.auto_stop_after_job:
+                    self._stop_session(active_session)
+            finally:
+                with self._lock:
+                    self._active_sessions.pop(job_id, None)
+                if semaphore_acquired:
+                    self._gpu_semaphore.release()
 
         elapsed = round(time.monotonic() - started, 3)
         billed_hours = elapsed / 3600.0

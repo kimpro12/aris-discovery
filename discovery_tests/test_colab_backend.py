@@ -505,6 +505,98 @@ class ColabBackendTests(unittest.TestCase):
         self.assertEqual(r2["status"], "succeeded")
         self.assertEqual(r2["metrics"]["ok"], 2)
 
+    def test_parallel_dedicated_t4_sessions_isolated_and_semaphore_capped(self):
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+
+        src = self.root / "par_src"
+        src.mkdir()
+        (src / "ok.py").write_text("print('ok')\n", encoding="utf-8")
+
+        state_lock = threading.Lock()
+        live_sessions: dict[str, str] = {}
+        exec_active = 0
+        max_exec_active = 0
+        used_sessions_per_job: dict[str, str] = {}
+        stopped_sessions: list[str] = []
+
+        def fake_cli(cmd, **kw):
+            nonlocal exec_active, max_exec_active
+            sub = cmd[4]
+            if sub == "usage":
+                return subprocess.CompletedProcess(cmd, 0, "Current balance: 997.00 compute units\n", "")
+            if sub == "sessions":
+                with state_lock:
+                    if not live_sessions:
+                        return subprocess.CompletedProcess(cmd, 0, "[colab] No active sessions found on server.\n", "")
+                    lines = [f"[{s}] m-t4-{i} | Hardware: T4 | Shape: Standard | Variant: GPU" for i, s in enumerate(live_sessions)]
+                    return subprocess.CompletedProcess(cmd, 0, "\n".join(lines) + "\n", "")
+            if sub == "new":
+                sname = cmd[cmd.index("-s") + 1]
+                with state_lock:
+                    live_sessions[sname] = "T4"
+                return subprocess.CompletedProcess(cmd, 0, f"[colab] Session '{sname}' READY.\n", "")
+            if sub == "upload":
+                return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+            if sub == "exec":
+                sname = cmd[cmd.index("-s") + 1]
+                jid_env = next(a for a in cmd if a.startswith("RESEARCH_JOB_ID="))
+                jid = jid_env.split("=", 1)[1]
+                with state_lock:
+                    used_sessions_per_job[jid] = sname
+                    exec_active += 1
+                    max_exec_active = max(max_exec_active, exec_active)
+                time.sleep(0.15)
+                with state_lock:
+                    exec_active -= 1
+                return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+            if sub == "download":
+                remote_path, local_path = cmd[-2], Path(cmd[-1])
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                if remote_path.endswith("meta.json"):
+                    local_path.write_text(json.dumps({"returncode": 0, "elapsed_seconds": 0.2, "has_result": True}), encoding="utf-8")
+                elif remote_path.endswith("result.json"):
+                    local_path.write_text(json.dumps({"ok": 1}), encoding="utf-8")
+                else:
+                    local_path.write_text("log\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+            if sub == "stop":
+                sname = cmd[cmd.index("-s") + 1]
+                with state_lock:
+                    live_sessions.pop(sname, None)
+                    stopped_sessions.append(sname)
+                return subprocess.CompletedProcess(cmd, 0, "[colab] Stopped.\n", "")
+            raise AssertionError(cmd)
+
+        # Even with attach_existing_session=True, parallel jobs must NEVER steal an active job's session!
+        runner = ColabRunner(
+            self.root / "parallel_exec",
+            {"backend": "colab", "gpu_ids": [0], "max_parallel_jobs": 2},
+            colab_cfg={
+                "accelerators": ["gpu_t4"],
+                "default_accelerator": "gpu_t4",
+                "attach_existing_session": True,
+                "auto_stop_after_job": True,
+                "kernel_warmup_seconds": 0,
+            },
+            cli_runner=fake_cli,
+        )
+
+        jobs = [
+            {"id": f"par-job-{i}", "hypothesis_id": "H01", "phase": "research", "round": 9,
+             "timeout_seconds": 60, "gpu_ids": [0], "script": "ok.py"}
+            for i in range(1, 4)
+        ]
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(lambda j: runner.run(j, src), jobs))
+
+        self.assertTrue(all(r["status"] == "succeeded" for r in results))
+        self.assertEqual(len(set(used_sessions_per_job.values())), 3)  # Every job got its own dedicated T4 session!
+        self.assertEqual(max_exec_active, 2)  # Ran 2 T4 sessions concurrently, capped by max_parallel_jobs=2!
+        self.assertEqual(len(live_sessions), 0)  # All 3 dedicated T4 sessions cleanly stopped!
+        self.assertEqual(len(stopped_sessions), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
