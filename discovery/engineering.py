@@ -123,8 +123,23 @@ _GPU_L4_CONTRACT_SECTION = (
 )
 
 
+_GPU_T4_CONTRACT_SECTION = (
+    "TARGET ACCELERATOR IS COLAB NVIDIA TESLA T4 (Turing sm_75, 15.3 GB VRAM, 12.7 GB host RAM, 235 GB disk). "
+    "Follow these mandatory T4 correctness and memory-safety rules: "
+    "(1) Precision: Turing sm_75 has native FP16 Tensor Cores and NO native BF16/TF32 — ALWAYS use torch.float16 "
+    "(NEVER torch.bfloat16) for models <= 3B (e.g. Qwen2.5-3B, MiniLM, DeBERTa) and cast final metric reductions to float32/float64. "
+    "(2) 7B+ LLMs on 15.3 GB VRAM / 12.7 GB Host RAM: NEVER load 7B+ weights in raw fp16/fp32 (causes VRAM or host RAM OOM); "
+    "load 7B models with 4-bit NF4 quantization via bitsandbytes (BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', "
+    "bnb_4bit_compute_dtype=torch.float16, bnb_4bit_use_double_quant=True)), low_cpu_mem_usage=True, and device_map={'': 0} (~4.8 GB VRAM). "
+    "(3) Throughput & memory hygiene: use torch.inference_mode(), torch.backends.cudnn.benchmark=True, attn_implementation='sdpa', "
+    "left-padding for causal LMs, batch sizes targeting 50-75% of 15 GB VRAM, del model + gc.collect() + torch.cuda.empty_cache() "
+    "between models/arms, zero per-batch .item()/.cpu()/.numpy() host-device sync stalls, and CPU-only (use_gpu: false) preflight checks "
+    "whenever feasible so preflight runs locally on VPS at 0 Colab compute units."
+)
+
+
 def execution_contract_for(hardware):
-    """Return an execution contract specialized for local GPU, Colab TPU v6e-1, or Colab L4."""
+    """Return an execution contract specialized for local GPU, Colab TPU v6e-1, L4, or T4."""
     contract = dict(_EXECUTION_CONTRACT)
     acc_type = (hardware or {}).get("accelerator_type")
     acc_id = (hardware or {}).get("accelerator_id")
@@ -132,6 +147,8 @@ def execution_contract_for(hardware):
         contract["tpu_v6e1"] = _TPU_V6E1_CONTRACT_SECTION
     elif acc_id == "gpu_l4":
         contract["gpu_l4"] = _GPU_L4_CONTRACT_SECTION
+    elif acc_id == "gpu_t4":
+        contract["gpu_t4"] = _GPU_T4_CONTRACT_SECTION
     return contract
 
 

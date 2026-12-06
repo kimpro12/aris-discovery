@@ -65,6 +65,8 @@ colab:
   max_total_compute_units: 800
   auto_stop_after_job: true
   attach_existing_session: true
+  high_mem: false
+  kernel_warmup_seconds: 5
   request_timeout_seconds: 120
   assign_retries: 0
   retry_initial_delay_seconds: 180
@@ -75,6 +77,7 @@ colab:
   rate_limit_default_wait_seconds: 1800
   tpu_packages: [transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
   l4_packages: [transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
+  t4_packages: [bitsandbytes, transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
 storage:
   enabled: false
   provider: hf_dataset

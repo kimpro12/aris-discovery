@@ -324,8 +324,9 @@ def detect_colab_hardware(accelerator: str) -> dict:
         "accelerator_type": "gpu",
         "accelerator_id": accelerator,
         "colab_variant": spec["cli_value"],
-        "cpu_cores": 12,
-        "total_ram_mb": 53000,
+        "cpu_cores": 2 if accelerator == "gpu_t4" else 12,
+        "total_ram_mb": 13000 if accelerator == "gpu_t4" else 53000,
+        "disk_free_gb": 235 if accelerator == "gpu_t4" else 110,
         "tpus": [],
         "gpus": [
             {
@@ -700,6 +701,8 @@ class ColabRunner:
         self.session_config_path = self.root / "colab_sessions.json"
         self.auto_stop_after_job = bool(self.colab_cfg.get("auto_stop_after_job", True))
         self.attach_existing_session = bool(self.colab_cfg.get("attach_existing_session", True))
+        self.high_mem = bool(self.colab_cfg.get("high_mem", False))
+        self.kernel_warmup_seconds = float(self.colab_cfg.get("kernel_warmup_seconds", 5.0))
         self.request_timeout = int(self.colab_cfg.get("request_timeout_seconds", 120))
         self.assign_retries = int(self.colab_cfg.get("assign_retries", 0))
         self.retry_initial_delay = float(self.colab_cfg.get("retry_initial_delay_seconds", 180))
@@ -944,9 +947,12 @@ class ColabRunner:
                 with lock_file.open("a") as lfh:
                     fcntl.flock(lfh, fcntl.LOCK_EX)
                     try:
+                        new_args = ["new", "-s", session_name, acc_spec["cli_flag"], acc_spec["cli_value"]]
+                        if self.high_mem and candidate in {"gpu_t4", "gpu_a100", "gpu_h100"}:
+                            new_args.append("--high-mem")
                         try:
                             new_proc = self._run_cli(
-                                ["new", "-s", session_name, acc_spec["cli_flag"], acc_spec["cli_value"]],
+                                new_args,
                                 timeout=self.request_timeout + 30,
                             )
                             rc = new_proc.returncode
@@ -1043,6 +1049,13 @@ class ColabRunner:
                     ["transformers", "datasets", "accelerate", "huggingface-hub", "sentence-transformers", "scipy", "scikit-learn"],
                 )
             )
+        if accelerator == "gpu_t4":
+            return list(
+                self.colab_cfg.get(
+                    "t4_packages",
+                    ["bitsandbytes", "transformers", "datasets", "accelerate", "huggingface-hub", "sentence-transformers", "scipy", "scikit-learn"],
+                )
+            )
         return list(
             self.colab_cfg.get(
                 "l4_packages",
@@ -1131,6 +1144,8 @@ class ColabRunner:
                 log_path=job_dir / "worker.log",
             )
             session_created = owned_session
+            if owned_session and self.kernel_warmup_seconds > 0:
+                self._sleep(self.kernel_warmup_seconds)
             with self._lock:
                 self._active_sessions[job_id] = active_session
             with _transaction(self.database) as db:
@@ -1186,6 +1201,12 @@ class ColabRunner:
                 exec_cmd.extend(["-f", str(driver_script)])
 
                 exec_proc = self._run_cli(exec_cmd, timeout=float(spec["timeout_seconds"]) + 600)
+                if (
+                    exec_proc.returncode != 0
+                    and "Connection was lost" in ((exec_proc.stderr or "") + (exec_proc.stdout or ""))
+                ):
+                    self._sleep(5.0)
+                    exec_proc = self._run_cli(exec_cmd, timeout=float(spec["timeout_seconds"]) + 600)
                 (job_dir / "worker.log").write_text(
                     (exec_proc.stdout or "") + ("\n--- STDERR ---\n" + exec_proc.stderr if exec_proc.stderr else ""),
                     encoding="utf-8",

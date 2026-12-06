@@ -152,6 +152,15 @@ class ColabBackendTests(unittest.TestCase):
         self.assertIn("gpu_l4", l4_contract)
         self.assertIn("bfloat16", l4_contract["gpu_l4"])
 
+        t4_hw = detect_colab_hardware("gpu_t4")
+        self.assertEqual(t4_hw["accelerator_type"], "gpu")
+        self.assertEqual(t4_hw["gpus"][0]["name"], "NVIDIA T4")
+        self.assertEqual(t4_hw["total_ram_mb"], 13000)
+        t4_contract = execution_contract_for(t4_hw)
+        self.assertIn("gpu_t4", t4_contract)
+        self.assertIn("torch.float16", t4_contract["gpu_t4"])
+        self.assertIn("4-bit NF4", t4_contract["gpu_t4"])
+
     def test_parsers(self):
         u = parse_colab_usage("Current balance: 998.45 compute units\nUsage rate: 3.32/hr\nActive assignments: 1\n")
         self.assertEqual(u, {"balance": 998.45, "rate_per_hour": 3.32, "active_assignments": 1})
@@ -216,7 +225,12 @@ class ColabBackendTests(unittest.TestCase):
         runner = ColabRunner(
             self.root / "exec",
             {"backend": "colab", "gpu_ids": [0], "max_total_gpu_hours": 10},
-            colab_cfg={"accelerators": ["tpu_v6e1", "gpu_l4"], "max_total_compute_units": 500, "auto_stop_after_job": True},
+            colab_cfg={
+                "accelerators": ["tpu_v6e1", "gpu_l4"],
+                "max_total_compute_units": 500,
+                "auto_stop_after_job": True,
+                "kernel_warmup_seconds": 0,
+            },
             storage=storage,
             cli_runner=fake_cli,
         )
