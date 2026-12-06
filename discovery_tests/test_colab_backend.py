@@ -467,16 +467,43 @@ class ColabBackendTests(unittest.TestCase):
         )
         self.assertEqual(res["status"], "succeeded")
 
-        # Now open the exact same execution dir with ColabRunner (migrates schema cleanly!).
+        # Now open the exact same execution dir with ColabRunner AND run a new remote job (migrates schema cleanly!).
+        def fake_cli(cmd, **kw):
+            sub = cmd[4]
+            if sub == "usage":
+                return subprocess.CompletedProcess(cmd, 0, "Current balance: 998.00 compute units\n", "")
+            if sub == "sessions":
+                return subprocess.CompletedProcess(cmd, 0, "[colab] No active sessions found on server.\n", "")
+            if sub in {"new", "upload", "exec", "stop"}:
+                return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+            if sub == "download":
+                remote_path, local_path = cmd[-2], Path(cmd[-1])
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                if remote_path.endswith("meta.json"):
+                    local_path.write_text(json.dumps({"returncode": 0, "elapsed_seconds": 1.0, "has_result": True}), encoding="utf-8")
+                elif remote_path.endswith("result.json"):
+                    local_path.write_text(json.dumps({"ok": 2}), encoding="utf-8")
+                else:
+                    local_path.write_text("log\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+            raise AssertionError(cmd)
+
         colab_runner = ColabRunner(
             exec_dir,
             {"backend": "colab", "gpu_ids": [0]},
-            colab_cfg={"accelerators": ["gpu_t4"], "default_accelerator": "gpu_t4"},
-            cli_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "Current balance: 998.00 compute units\n", ""),
+            colab_cfg={"accelerators": ["gpu_t4"], "default_accelerator": "gpu_t4", "kernel_warmup_seconds": 0},
+            cli_runner=fake_cli,
         )
         st = colab_runner.status()
         self.assertEqual(st["backend"], "colab")
         self.assertTrue(any(j["id"] == "local-prior-1" and j["status"] == "succeeded" for j in st["jobs"]))
+        r2 = colab_runner.run(
+            {"id": "colab-after-migrate-1", "hypothesis_id": "H01", "phase": "research", "round": 8,
+             "timeout_seconds": 60, "gpu_ids": [0], "script": "ok.py"},
+            src,
+        )
+        self.assertEqual(r2["status"], "succeeded")
+        self.assertEqual(r2["metrics"]["ok"], 2)
 
 
 if __name__ == "__main__":

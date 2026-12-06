@@ -738,6 +738,8 @@ class ColabRunner:
                     reserved REAL NOT NULL,
                     billed REAL NOT NULL DEFAULT 0,
                     compute_units REAL NOT NULL DEFAULT 0,
+                    token TEXT NOT NULL DEFAULT '',
+                    boot_id TEXT NOT NULL DEFAULT 'colab',
                     session_name TEXT,
                     cancel INTEGER NOT NULL DEFAULT 0,
                     result TEXT
@@ -752,6 +754,10 @@ class ColabRunner:
                 db.execute("ALTER TABLE jobs ADD COLUMN compute_units REAL NOT NULL DEFAULT 0")
             if "session_name" not in existing_cols:
                 db.execute("ALTER TABLE jobs ADD COLUMN session_name TEXT")
+            if "token" not in existing_cols:
+                db.execute("ALTER TABLE jobs ADD COLUMN token TEXT NOT NULL DEFAULT ''")
+            if "boot_id" not in existing_cols:
+                db.execute("ALTER TABLE jobs ADD COLUMN boot_id TEXT NOT NULL DEFAULT 'colab'")
 
     def target_hardware(self, job: dict) -> dict:
         accelerator = route_accelerator(job, self.colab_cfg)
@@ -1127,9 +1133,9 @@ class ColabRunner:
             self._prepare_resume_checkpoint(db, spec, ckpt_dir)
             session_name = f"aris-{re.sub(r'[^a-zA-Z0-9_-]', '-', job_id)[:24]}-{uuid.uuid4().hex[:6]}"
             db.execute(
-                "INSERT INTO jobs (id, spec, job_dir, status, accelerator, reserved, session_name)"
-                " VALUES (?, ?, ?, 'starting', ?, ?, ?)",
-                (job_id, spec_text, str(job_dir), accelerator, reserved, session_name),
+                "INSERT INTO jobs (id, spec, job_dir, status, accelerator, reserved, token, boot_id, session_name)"
+                " VALUES (?, ?, ?, 'starting', ?, ?, ?, 'colab', ?)",
+                (job_id, spec_text, str(job_dir), accelerator, reserved, uuid.uuid4().hex, session_name),
             )
 
         usage_before = self.query_usage()
