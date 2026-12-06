@@ -1019,6 +1019,7 @@ class ColabRunner:
                     fh.write(f"[colab-alloc] {msg}\n")
 
         attempt_idx = 0
+        server_5xx_count = 0
         while True:
             if self._is_emergency_stopped():
                 raise ExecutionError("Emergency stop is set during Colab allocation retry")
@@ -1127,6 +1128,17 @@ class ColabRunner:
                 if info["is_rate_limited"]:
                     sleep_for = min(remaining, float(info["retry_after"] or rate_wait_default))
                     _log(f"Rate limited (HTTP 429); sleeping {sleep_for:.1f}s")
+                    self._sleep(sleep_for)
+                    continue
+
+                if info["kind"] == "server_5xx":
+                    server_5xx_count += 1
+                    if server_5xx_count == 1:
+                        sleep_for = min(remaining, max(0.0, float(self.retry_initial_delay)))
+                    else:
+                        extra_s = max(0.0, float(self._rand(60.0, 180.0)))
+                        sleep_for = min(remaining, max(0.0, float(self.retry_initial_delay) + extra_s))
+                    _log(f"HTTP 5xx #{server_5xx_count}; sleeping {sleep_for:.1f}s")
                     self._sleep(sleep_for)
                     continue
 

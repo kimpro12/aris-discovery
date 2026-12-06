@@ -365,9 +365,10 @@ class ColabBackendTests(unittest.TestCase):
             slept.append(round(sec, 2))
             now[0] += sec
 
-        # Scenario 1: 503 -> 429 (default 1800s) -> wrong HW (T4 released!) -> timeout reconciled to V6E1!
+        # Scenario 1: 503 (#1=180s) -> 503 (#2=180+120=300s) -> 429 (1800s) -> wrong HW (T4 released, 180s) -> timeout reconciled!
         events = [
             ("new", 1, "", "Backend returned HTTP 503 Service Unavailable"),
+            ("new", 1, "", "Backend returned HTTP 502 Bad Gateway"),
             ("new", 1, "", "HTTP 429 Too Many Requests"),
             ("new", 0, "[colab] Session READY.\n", ""),  # wrong HW (T4)
             ("new", 1, "", "Allocation request for V6E1 timed out"),  # reconciled via sessions!
@@ -416,14 +417,14 @@ class ColabBackendTests(unittest.TestCase):
             },
             cli_runner=fake_cli,
             sleep_fn=fake_sleep,
-            rand_fn=lambda lo, hi: 1.0,  # deterministic 1.0 jitter for exact schedule check
+            rand_fn=lambda lo, hi: (lo + hi) / 2.0,  # midpoint: 1.0 for [0.8,1.2], 120.0 for [60,180]
             clock_fn=lambda: now[0],
         )
         sname, acc, owned, attempts = runner.allocate_session("v6e-sess", "tpu_v6e1")
         self.assertEqual((sname, acc, owned), ("v6e-sess", "tpu_v6e1", True))
-        self.assertEqual(slept, [180.0, 1800.0, 270.0])  # 3.0m (503), 30.0m (429), 4.5m (wrong HW)
+        self.assertEqual(slept, [180.0, 300.0, 1800.0, 180.0])  # 3m (5xx#1), 3m+2m (5xx#2), 30m (429), 3m (wrong HW)
         self.assertEqual(len(stop_calls), 1)  # wrong T4 was released immediately!
-        self.assertEqual([a["kind"] for a in attempts], ["server_5xx", "rate_limited", "wrong_hardware", "timeout"])
+        self.assertEqual([a["kind"] for a in attempts], ["server_5xx", "server_5xx", "rate_limited", "wrong_hardware", "timeout"])
 
         # Scenario 2: Permanent 403 stops immediately with 0 sleeps!
         slept2 = []
