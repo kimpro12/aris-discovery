@@ -447,9 +447,90 @@ class Campaign:
             logs[job["id"]] = entry
         return logs
 
+    @staticmethod
+    def _compact_tree(value, *, max_list=20, max_str=1500, depth=0):
+        if isinstance(value, str):
+            return value if len(value) <= max_str else value[:max_str] + f"...[truncated {len(value)} chars]"
+        if isinstance(value, list):
+            if len(value) > max_list:
+                head = [Campaign._compact_tree(x, max_list=max_list, max_str=max_str, depth=depth + 1) for x in value[:3]]
+                return {"_truncated_list_len": len(value), "sample": head}
+            return [Campaign._compact_tree(x, max_list=max_list, max_str=max_str, depth=depth + 1) for x in value]
+        if isinstance(value, dict):
+            if depth >= 4 and len(value) > 20:
+                return {"_truncated_dict_keys": len(value), "sample_keys": sorted(value.keys())[:10]}
+            out = {}
+            for k, v in value.items():
+                if any(tok in str(k).lower() for tok in ("predictions", "raw_records", "per_query", "item_traces")):
+                    if isinstance(v, list) and len(v) > 5:
+                        out[k] = {"_truncated_list_len": len(v)}
+                        continue
+                    if isinstance(v, dict) and len(v) > 10:
+                        out[k] = {"_truncated_dict_keys": len(v)}
+                        continue
+                out[k] = Campaign._compact_tree(v, max_list=max_list, max_str=max_str, depth=depth + 1)
+            return out
+        return value
+
+    @staticmethod
+    def _compact_evidence_job(job, *, is_recent=False):
+        keep = {
+            k: job[k]
+            for k in (
+                "id", "hypothesis_id", "round", "phase", "rigor", "status", "decision",
+                "elapsed_seconds", "billed_gpu_hours", "accelerator", "message",
+                "engineering_gate", "failure_diagnosis",
+            )
+            if k in job
+        }
+        if isinstance(job.get("metrics"), dict):
+            keep["metrics"] = Campaign._compact_tree(
+                job["metrics"],
+                max_list=25 if is_recent else 10,
+                max_str=1500 if is_recent else 500,
+            )
+        return keep
+
+    @staticmethod
+    def _compact_round(record):
+        dec = record.get("decision") or {}
+        compact_dec = {
+            k: dec[k]
+            for k in ("decision", "current_claim_strength", "decision_rationale",
+                      "most_important_unresolved_question", "what_we_learned")
+            if k in dec
+        }
+        return {
+            "number": record.get("number"),
+            "executed": record.get("executed"),
+            "decision": compact_dec,
+            "experiments": [
+                {k: e[k] for k in ("experiment_id", "hypothesis_id", "priority", "models", "datasets", "num_seeds", "estimated_gpu_hours") if k in e}
+                for e in (record.get("experiments") or [])
+            ],
+            "results": [
+                {k: r[k] for k in ("id", "hypothesis_id", "status", "rigor", "elapsed_seconds", "message") if k in r}
+                for r in (record.get("results") or [])
+            ],
+        }
+
     def _supervise(self, state, number):
         evidence = state["pilot_results"] + [job for r in state["rounds"] for job in r["results"]]
         resources = self.runner.status()
+        compact_resources = dict(resources)
+        if isinstance(compact_resources.get("jobs"), list) and len(compact_resources["jobs"]) > 25:
+            compact_resources["jobs_total_count"] = len(compact_resources["jobs"])
+            compact_resources["jobs"] = compact_resources["jobs"][-25:]
+        recent_round = state["rounds"][-1]["number"] if state["rounds"] else 0
+        compact_evidence = [
+            self._compact_evidence_job(job, is_recent=(job.get("round") == recent_round))
+            for job in evidence
+        ]
+        compact_rounds = [self._compact_round(r) for r in state["rounds"]]
+        compact_neg = [
+            {k: job[k] for k in ("id", "hypothesis_id", "status", "decision", "message") if k in job}
+            for job in evidence if job.get("decision") == "KILL"
+        ]
         settings = self.config["research_loop"]
         graph = (state.get("knowledge") or {}).get("graph") or {}
         base_payload = {
@@ -466,12 +547,12 @@ class Campaign:
                 "landscape": graph.get("landscape", ""),
                 "gaps": (graph.get("gaps") or [])[:10],
             },
-            "rounds": state["rounds"], "hypotheses": state["hypotheses"],
-            "evidence": evidence,
+            "rounds": compact_rounds, "hypotheses": state["hypotheses"],
+            "evidence": compact_evidence,
             "evidence_logs": self._evidence_logs(evidence),
             "branches": state["branches"], "claims": state["claims"],
-            "negative_results": [job for job in evidence if job.get("decision") == "KILL"],
-            "resources": resources,
+            "negative_results": compact_neg,
+            "resources": compact_resources,
             "hardware": (
                 {
                     "backend": self.config["execution"]["backend"],

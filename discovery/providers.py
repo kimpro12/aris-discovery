@@ -508,7 +508,13 @@ def _openai(settings: dict, instructions: str, payload: dict) -> dict:
                 envelope = _read_openai_response(stream)
             break
         except urllib.error.HTTPError as exc:
-            last_error = ProviderError(f"OpenAI returned HTTP {exc.code}. Check model access for {model}.")
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace").strip()[:280]
+            except Exception:
+                pass
+            detail = f" ({err_body})" if err_body else ""
+            last_error = ProviderError(f"OpenAI returned HTTP {exc.code}. Check model access for {model}.{detail}")
             if exc.code not in {429, 500, 502, 503, 504} or attempt >= retries:
                 raise last_error from exc
         except (urllib.error.URLError, TimeoutError) as exc:
