@@ -714,6 +714,7 @@ class ColabRunner:
         self.retry_max_total = float(self.colab_cfg.get("retry_max_total_seconds", 86400))
         self.rate_limit_wait = float(self.colab_cfg.get("rate_limit_default_wait_seconds", 1800))
         self._active_sessions: dict[str, str] = {}
+        self._in_flight_jobs: set[str] = set()
         self._lock = threading.Lock()
         self._gpu_semaphore = threading.BoundedSemaphore(max(1, self.parallel))
 
@@ -881,6 +882,47 @@ class ColabRunner:
         with self._lock:
             return set(self._active_sessions.values())
 
+    def _adopt_unmanaged_web_session(self, endpoint: str, accelerator: str) -> str | None:
+        """Register an active server-side Colab Web session ([?]) into session_config_path."""
+        if self._cli_runner is not None:
+            return None
+        colab_py = Path(shutil.which(self.binary) or self.binary)
+        try:
+            first_line = colab_py.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+            py_exe = first_line[2:].strip() if first_line.startswith("#!") else sys.executable
+        except OSError:
+            return None
+        adopt_name = f"web-{accelerator.replace('_', '-')}-{re.sub(r'[^a-zA-Z0-9]', '', endpoint)[-6:]}"
+        helper = (
+            "from colab_cli.common import state\n"
+            "from colab_cli.state import SessionState\n"
+            "import sys\n"
+            "cfg, ep, name = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "state.auth_provider = sys.argv[4]\n"
+            "state.config_path = cfg\n"
+            "for a in state.client.list_assignments():\n"
+            "    if a.endpoint == ep and a.runtime_proxy_info and a.runtime_proxy_info.url:\n"
+            "        pi = a.runtime_proxy_info\n"
+            "        state.store.add(SessionState(name=name, url=pi.url, token=pi.token, endpoint=a.endpoint, "
+            "token_expires_at=pi.expires_at(), variant=a.variant.name, accelerator=a.accelerator.value, "
+            "machine_shape=a.machine_shape.name))\n"
+            "        print(name)\n"
+            "        break\n"
+        )
+        try:
+            proc = subprocess.run(
+                [py_exe, "-c", helper, str(self.session_config_path), endpoint, adopt_name, self.auth],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0 and adopt_name in (proc.stdout or ""):
+                return adopt_name
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return None
+
     def _find_reusable_session(self, acceptable: list[str], *, job_id: str | None = None) -> tuple[str, str] | None:
         if not self.attach_existing_session:
             return None
@@ -888,13 +930,19 @@ class ColabRunner:
         with self._lock:
             claimed = set(self._active_sessions.values())
             for sess in sessions:
-                if sess["name"] in claimed:
+                sname = sess["name"]
+                if sname != "?" and sname in claimed:
                     continue
                 for acc in acceptable:
                     if session_matches_accelerator(sess, acc):
+                        if sname == "?":
+                            adopted = self._adopt_unmanaged_web_session(sess["endpoint"], acc)
+                            if not adopted or adopted in claimed:
+                                continue
+                            sname = adopted
                         if job_id is not None:
-                            self._active_sessions[job_id] = sess["name"]
-                        return sess["name"], acc
+                            self._active_sessions[job_id] = sname
+                        return sname, acc
         return None
 
     def _is_emergency_stopped(self) -> bool:
@@ -1197,6 +1245,8 @@ class ColabRunner:
         timed_out = False
 
         semaphore_acquired = False
+        with self._lock:
+            self._in_flight_jobs.add(job_id)
         try:
             self._gpu_semaphore.acquire()
             semaphore_acquired = True
@@ -1352,6 +1402,7 @@ class ColabRunner:
             finally:
                 with self._lock:
                     self._active_sessions.pop(job_id, None)
+                    self._in_flight_jobs.discard(job_id)
                 if semaphore_acquired:
                     self._gpu_semaphore.release()
 
@@ -1463,7 +1514,7 @@ class ColabRunner:
             rows = db.execute("SELECT id, job_dir, accelerator, session_name FROM jobs WHERE status IN ('starting', 'running')").fetchall()
             for row in rows:
                 with self._lock:
-                    alive = row["id"] in self._active_sessions
+                    alive = (row["id"] in self._active_sessions) or (row["id"] in self._in_flight_jobs)
                 if not alive:
                     result = {
                         "id": row["id"],
