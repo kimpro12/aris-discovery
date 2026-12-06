@@ -454,6 +454,7 @@ def parse_colab_sessions(text: str) -> list[dict]:
 def _build_remote_driver(
     *,
     remote_dir: str,
+    bundle_path: str,
     script_rel: str,
     args: list[str],
     timeout_seconds: float,
@@ -464,6 +465,7 @@ def _build_remote_driver(
     """Generate a self-contained Python bootstrapper executed via `colab exec -f`."""
     payload = {
         "remote_dir": remote_dir,
+        "bundle_path": bundle_path,
         "script_rel": script_rel,
         "args": args,
         "timeout_seconds": float(timeout_seconds),
@@ -480,7 +482,7 @@ import tarfile
 import time
 from pathlib import Path
 
-CFG = {json.dumps(payload, ensure_ascii=False)}
+CFG = json.loads({json.dumps(json.dumps(payload, ensure_ascii=False))})
 REMOTE_DIR = Path(CFG["remote_dir"])
 SOURCE_DIR = REMOTE_DIR / "source"
 JOB_DIR = REMOTE_DIR / "job"
@@ -489,7 +491,7 @@ RESULT_PATH = JOB_DIR / "result.json"
 HEARTBEAT_PATH = JOB_DIR / "heartbeat"
 LOG_PATH = REMOTE_DIR / "output.log"
 META_PATH = REMOTE_DIR / "meta.json"
-BUNDLE_PATH = REMOTE_DIR / "bundle.tar.gz"
+BUNDLE_PATH = Path(CFG["bundle_path"])
 CKPT_ARCHIVE = REMOTE_DIR / "checkpoint.tar.gz"
 
 SOURCE_DIR.mkdir(parents=True, exist_ok=True)
@@ -1154,7 +1156,9 @@ class ColabRunner:
                     (allocated_accelerator, active_session, job_id),
                 )
 
-            remote_dir = f"/content/aris_jobs/{re.sub(r'[^a-zA-Z0-9_.-]', '_', job_id)}"
+            safe_jid = re.sub(r"[^a-zA-Z0-9_.-]", "_", job_id)
+            remote_dir = f"/content/aris_jobs/{safe_jid}"
+            remote_bundle = f"/content/aris_bundle_{safe_jid}.tar.gz"
             with tempfile.TemporaryDirectory(prefix="aris-colab-stage-") as tmp:
                 tmp_path = Path(tmp)
                 bundle_tar = tmp_path / "bundle.tar.gz"
@@ -1164,16 +1168,18 @@ class ColabRunner:
                         tar.add(ckpt_dir, arcname="job/checkpoint")
 
                 up_proc = self._run_cli(
-                    ["upload", "-s", active_session, str(bundle_tar), f"{remote_dir}/bundle.tar.gz"],
+                    ["upload", "-s", active_session, str(bundle_tar), remote_bundle],
                     timeout=300,
                 )
                 if up_proc.returncode != 0:
-                    raise ExecutionError(f"Colab upload failed: {(up_proc.stderr or up_proc.stdout)[-400:]}")
+                    err = re.sub(r"colab-runtime-proxy-token=[^\s&]+", "colab-runtime-proxy-token=REDACTED", (up_proc.stderr or up_proc.stdout))
+                    raise ExecutionError(f"Colab upload failed: {err[-400:]}")
 
                 driver_script = tmp_path / "remote_driver.py"
                 driver_script.write_text(
                     _build_remote_driver(
                         remote_dir=remote_dir,
+                        bundle_path=remote_bundle,
                         script_rel=spec["script_rel"],
                         args=spec["args"],
                         timeout_seconds=spec["timeout_seconds"],

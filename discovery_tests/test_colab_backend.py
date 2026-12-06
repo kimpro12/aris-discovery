@@ -161,6 +161,21 @@ class ColabBackendTests(unittest.TestCase):
         self.assertIn("torch.float16", t4_contract["gpu_t4"])
         self.assertIn("4-bit NF4", t4_contract["gpu_t4"])
 
+        # Remote driver must compile cleanly with boolean JSON values intact.
+        from discovery.colab_backend import _build_remote_driver
+        driver_src = _build_remote_driver(
+            remote_dir="/content/aris_jobs/j1",
+            bundle_path="/content/aris_bundle_j1.tar.gz",
+            script_rel="run.py",
+            args=[],
+            timeout_seconds=60,
+            accelerator="gpu_t4",
+            packages=["bitsandbytes"],
+            install_torch_tpu=False,
+        )
+        compile(driver_src, "<remote_driver>", "exec")
+        self.assertIn("json.loads(", driver_src)
+
     def test_parsers(self):
         u = parse_colab_usage("Current balance: 998.45 compute units\nUsage rate: 3.32/hr\nActive assignments: 1\n")
         self.assertEqual(u, {"balance": 998.45, "rate_per_hour": 3.32, "active_assignments": 1})
