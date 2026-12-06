@@ -1166,7 +1166,7 @@ class ColabRunner:
         return list(
             self.colab_cfg.get(
                 "l4_packages",
-                ["transformers", "datasets", "accelerate", "huggingface-hub", "sentence-transformers", "scipy", "scikit-learn"],
+                ["bitsandbytes", "transformers", "datasets", "accelerate", "huggingface-hub", "sentence-transformers", "scipy", "scikit-learn"],
             )
         )
 

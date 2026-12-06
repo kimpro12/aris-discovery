@@ -114,12 +114,20 @@ _TPU_V6E1_CONTRACT_SECTION = (
 )
 
 _GPU_L4_CONTRACT_SECTION = (
-    "TARGET ACCELERATOR IS COLAB NVIDIA L4 (Ada Lovelace sm_89, 23 GB VRAM, native BF16/TF32/FP8, SDPA). "
-    "Follow these mandatory L4 optimization rules: load models in torch.bfloat16, enable torch.backends.cuda.matmul.allow_tf32=True, "
-    "torch.backends.cudnn.allow_tf32=True, torch.backends.cudnn.benchmark=True, attn_implementation='sdpa', torch.inference_mode(), "
-    "left-padding for causal LMs, batch sizing targeting 50-80% of 23 GB VRAM (free intermediates with del + torch.cuda.empty_cache() "
-    "between arms), pin_memory=True + non_blocking=True transfers, zero per-batch .item()/.cpu()/.numpy() host-device sync stalls, "
-    "and CPU-runnable (use_gpu: false) correctness/sanity preflight checks where feasible so preflight burns 0 Colab units."
+    "TARGET ACCELERATOR IS COLAB NVIDIA L4 (Ada Lovelace sm_89, 23.0 GB VRAM, ~53 GB host RAM, ~235 GB disk, native BF16/TF32/SDPA). "
+    "Follow these mandatory L4 optimization & memory-safety rules: "
+    "(1) Precision & model sizing on 23.0 GB VRAM: load <=7B models (e.g. Qwen2.5-3B/7B, Mistral-7B, MiniLM) in native torch.bfloat16 "
+    "with device_map={'': 0} and low_cpu_mem_usage=True (~15 GB for 7B); NEVER load >=14B models in raw bf16/fp16 (14B bf16 = 28 GB, "
+    "32B bf16 = 64 GB -> immediate CUDA OOM on 23 GB L4!). Instead, ALWAYS load 14B (~9.5 GB VRAM) and 32B (~19.0 GB VRAM) models with "
+    "4-bit NF4 quantization via bitsandbytes (BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type='nf4', "
+    "bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True)), low_cpu_mem_usage=True, and device_map={'': 0}. "
+    "(2) Logit & KV-cache memory hygiene (especially for 32B on 23 GB VRAM): ALWAYS slice hidden_states[:, -1:, :] before lm_head "
+    "(or pass logits_to_keep=1) to avoid multi-GB full-vocab logit allocations; ALWAYS run a representative worst-case-length batch-size "
+    "probe (falling back down to batch_size=2 or 1 for 32B!) before full evaluation; NEVER call output_hidden_states=True on 7B+ long prompts. "
+    "(3) Throughput & cleanup: enable torch.backends.cuda.matmul.allow_tf32=True, torch.backends.cudnn.allow_tf32=True, "
+    "torch.backends.cudnn.benchmark=True, attn_implementation='sdpa', torch.inference_mode(), left-padding for causal LMs, "
+    "del model, tokenizer; gc.collect(); torch.cuda.empty_cache() between models (and clear HF snapshot cache after finishing huge 14B/32B "
+    "models so disk never fills), zero per-batch .item()/.cpu()/.numpy() sync stalls, and CPU-runnable (use_gpu: false) preflight checks."
 )
 
 
