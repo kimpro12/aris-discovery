@@ -45,6 +45,7 @@ research_loop:
   human_checkpoint: after_each_round
   allow_branching: true
   allow_pivot: true
+  round_guidance: ""
 execution:
   backend: local
   gpu_ids: [0]
@@ -78,6 +79,7 @@ colab:
   tpu_packages: [transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
   l4_packages: [transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
   t4_packages: [bitsandbytes, transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
+  a100_packages: [bitsandbytes, transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
 storage:
   enabled: false
   provider: hf_dataset

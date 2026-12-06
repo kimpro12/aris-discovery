@@ -142,8 +142,25 @@ _GPU_T4_CONTRACT_SECTION = (
 )
 
 
+_GPU_A100_CONTRACT_SECTION = (
+    "TARGET ACCELERATOR IS COLAB NVIDIA A100-SXM4-80GB (Ampere sm_80, 81.9 GB VRAM, 167 GB host RAM, 236 GB free disk, "
+    "native BF16 + TF32 + SDPA). Follow these mandatory A100-80GB scaling & memory-safety rules: "
+    "(1) Precision & model sizing: load <=14B models (e.g. Qwen2.5-7B/14B, Mistral-7B, Gemma-2-9B) in native torch.bfloat16 "
+    "with device_map={'': 0} and low_cpu_mem_usage=True; for 24B-32B models (e.g. Qwen2.5-32B-Instruct ~64 GB in bf16), "
+    "use torch.bfloat16 with modest batch sizes + logits_to_keep=1 (or slice hidden_states[:, -1:, :] before lm_head to avoid "
+    "multi-GB full-vocab logit allocations) OR 4-bit NF4 via bitsandbytes (bnb_4bit_compute_dtype=torch.bfloat16, ~19 GB VRAM) "
+    "if long prompts/large batches need extra KV-cache headroom; for 70B+ models always use 4-bit NF4 (~40 GB VRAM). "
+    "(2) Throughput & Ampere optimization: enable torch.backends.cuda.matmul.allow_tf32=True, torch.backends.cudnn.allow_tf32=True, "
+    "torch.backends.cudnn.benchmark=True, attn_implementation='sdpa', torch.inference_mode(), left-padding for causal LMs, "
+    "zero per-batch .item()/.cpu()/.numpy() sync stalls, and representative-length batch-size probing targeting 55-80% of 80 GB VRAM. "
+    "(3) Cleanup & disk hygiene (236 GB free): ALWAYS run del model, tokenizer; gc.collect(); torch.cuda.empty_cache() between models; "
+    "if loading multiple >=14B models sequentially (each 32B model is ~65 GB on disk), remove previous huge model snapshots from HF cache "
+    "after finishing that model so /content never fills 236 GB disk. Keep preflight checks CPU-only (use_gpu: false) where feasible."
+)
+
+
 def execution_contract_for(hardware):
-    """Return an execution contract specialized for local GPU, Colab TPU v6e-1, L4, or T4."""
+    """Return an execution contract specialized for local GPU, Colab TPU v6e-1, L4, T4, or A100-80GB."""
     contract = dict(_EXECUTION_CONTRACT)
     acc_type = (hardware or {}).get("accelerator_type")
     acc_id = (hardware or {}).get("accelerator_id")
@@ -153,6 +170,8 @@ def execution_contract_for(hardware):
         contract["gpu_l4"] = _GPU_L4_CONTRACT_SECTION
     elif acc_id == "gpu_t4":
         contract["gpu_t4"] = _GPU_T4_CONTRACT_SECTION
+    elif acc_id == "gpu_a100":
+        contract["gpu_a100"] = _GPU_A100_CONTRACT_SECTION
     return contract
 
 

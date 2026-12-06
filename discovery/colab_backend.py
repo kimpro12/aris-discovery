@@ -89,10 +89,10 @@ COLAB_ACCELERATORS = {
         "cli_value": "A100",
         "variant": "GPU",
         "kind": "gpu",
-        "display_name": "NVIDIA A100-SXM4-40GB",
+        "display_name": "NVIDIA A100-SXM4-80GB",
         "compute_capability": "8.0",
-        "total_vram_mb": 40960,
-        "free_vram_mb": 40000,
+        "total_vram_mb": 81920,
+        "free_vram_mb": 80000,
         "hardware_precisions": ["fp32", "fp64", "fp16", "bf16", "tf32"],
     },
     "gpu_h100": {
@@ -1108,10 +1108,10 @@ class ColabRunner:
                     ["transformers", "datasets", "accelerate", "huggingface-hub", "sentence-transformers", "scipy", "scikit-learn"],
                 )
             )
-        if accelerator == "gpu_t4":
+        if accelerator in {"gpu_t4", "gpu_a100", "gpu_h100"}:
             return list(
                 self.colab_cfg.get(
-                    "t4_packages",
+                    "t4_packages" if accelerator == "gpu_t4" else "a100_packages",
                     ["bitsandbytes", "transformers", "datasets", "accelerate", "huggingface-hub", "sentence-transformers", "scipy", "scikit-learn"],
                 )
             )

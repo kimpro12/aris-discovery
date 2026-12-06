@@ -61,7 +61,7 @@ def load(path):
                 number(value, field, lower=0 if zero_allowed else 1, integer=type(example) is int)
             elif type(value) is not type(example):
                 raise ValueError(f"{field} must be {type(example).__name__}")
-            elif isinstance(value, str) and not value.strip() and field not in {"storage.hf_repo_id", "storage.prefix"}:
+            elif isinstance(value, str) and not value.strip() and field not in {"storage.hf_repo_id", "storage.prefix", "research_loop.round_guidance"}:
                 raise ValueError(f"{field} is empty")
     if config["execution"]["backend"] not in {"local", "colab", "hybrid"}:
         raise ValueError("execution.backend must be local, colab, or hybrid")
