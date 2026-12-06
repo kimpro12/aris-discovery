@@ -449,6 +449,35 @@ class ColabBackendTests(unittest.TestCase):
             runner2.allocate_session("v6e-auth", "tpu_v6e1")
         self.assertEqual(slept2, [])
 
+    def test_colab_runner_migrates_local_runner_sqlite_seamlessly(self):
+        from discovery.execution import Runner
+
+        exec_dir = self.root / "migrated_exec"
+        local_runner = Runner(exec_dir, {"backend": "local", "gpu_ids": []})
+        src = self.root / "m_src"
+        src.mkdir()
+        (src / "ok.py").write_text(
+            "import json, os\nopen(os.environ['RESEARCH_RESULT'], 'w').write(json.dumps({'ok': 1}))\n",
+            encoding="utf-8",
+        )
+        res = local_runner.run(
+            {"id": "local-prior-1", "hypothesis_id": "H01", "phase": "research", "round": 7,
+             "timeout_seconds": 10, "gpu_ids": [], "script": "ok.py"},
+            src,
+        )
+        self.assertEqual(res["status"], "succeeded")
+
+        # Now open the exact same execution dir with ColabRunner (migrates schema cleanly!).
+        colab_runner = ColabRunner(
+            exec_dir,
+            {"backend": "colab", "gpu_ids": [0]},
+            colab_cfg={"accelerators": ["gpu_t4"], "default_accelerator": "gpu_t4"},
+            cli_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "Current balance: 998.00 compute units\n", ""),
+        )
+        st = colab_runner.status()
+        self.assertEqual(st["backend"], "colab")
+        self.assertTrue(any(j["id"] == "local-prior-1" and j["status"] == "succeeded" for j in st["jobs"]))
+
 
 if __name__ == "__main__":
     unittest.main()

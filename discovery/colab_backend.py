@@ -744,6 +744,14 @@ class ColabRunner:
                 );
                 """
             )
+            # Migrate execution.sqlite3 created by local Runner seamlessly when switching to ColabRunner.
+            existing_cols = {row[1] for row in db.execute("PRAGMA table_info(jobs)")}
+            if "accelerator" not in existing_cols:
+                db.execute("ALTER TABLE jobs ADD COLUMN accelerator TEXT NOT NULL DEFAULT 'local'")
+            if "compute_units" not in existing_cols:
+                db.execute("ALTER TABLE jobs ADD COLUMN compute_units REAL NOT NULL DEFAULT 0")
+            if "session_name" not in existing_cols:
+                db.execute("ALTER TABLE jobs ADD COLUMN session_name TEXT")
 
     def target_hardware(self, job: dict) -> dict:
         accelerator = route_accelerator(job, self.colab_cfg)
