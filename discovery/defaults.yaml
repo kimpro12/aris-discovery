@@ -80,6 +80,7 @@ colab:
   l4_packages: [bitsandbytes, transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
   t4_packages: [bitsandbytes, transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
   a100_packages: [bitsandbytes, transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
+  g4_packages: [bitsandbytes, transformers, datasets, accelerate, huggingface-hub, sentence-transformers, scipy, scikit-learn]
 storage:
   enabled: false
   provider: hf_dataset

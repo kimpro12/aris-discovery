@@ -158,6 +158,25 @@ class ColabBackendTests(unittest.TestCase):
         self.assertEqual(t4_hw["total_ram_mb"], 13000)
         t4_contract = execution_contract_for(t4_hw)
         self.assertIn("gpu_t4", t4_contract)
+
+        g4_hw = detect_colab_hardware("gpu_g4")
+        self.assertEqual(g4_hw["accelerator_type"], "gpu")
+        self.assertEqual(g4_hw["gpus"][0]["name"], "NVIDIA RTX PRO 6000 Blackwell Server Edition")
+        self.assertEqual(g4_hw["gpus"][0]["compute_capability"], "12.0")
+        self.assertEqual(g4_hw["gpus"][0]["total_vram_mb"], 97887)
+        self.assertEqual(g4_hw["total_ram_mb"], 180224)
+        self.assertEqual(g4_hw["disk_free_gb"], 236)
+        g4_contract = execution_contract_for(g4_hw)
+        self.assertIn("gpu_g4", g4_contract)
+        self.assertIn("Blackwell", g4_contract["gpu_g4"])
+        self.assertIn("torch.bfloat16", g4_contract["gpu_g4"])
+        self.assertEqual(acceptable_accelerators_for("gpu_g4", {"accelerators": ["gpu_g4"]}), ["gpu_g4"])
+        parsed_g4 = parse_colab_sessions(
+            "[ready-g4] gpu-g4-s-use5a3-2e4qmwhlgv437 | Hardware: G4 | Shape: Standard | Variant: GPU\n"
+        )
+        self.assertEqual(len(parsed_g4), 1)
+        self.assertEqual(parsed_g4[0]["name"], "ready-g4")
+        self.assertEqual(parsed_g4[0]["hardware"], "G4")
         self.assertIn("torch.float16", t4_contract["gpu_t4"])
         self.assertIn("4-bit NF4", t4_contract["gpu_t4"])
 

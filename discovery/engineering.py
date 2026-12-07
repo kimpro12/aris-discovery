@@ -167,8 +167,28 @@ _GPU_A100_CONTRACT_SECTION = (
 )
 
 
+_GPU_G4_CONTRACT_SECTION = (
+    "TARGET ACCELERATOR IS COLAB NVIDIA RTX PRO 6000 BLACKWELL SERVER EDITION (Blackwell sm_120, 97,887 MiB / ~96 GB VRAM, "
+    "176 GiB host RAM, 236 GB free disk, CUDA 13.0 / PyTorch 2.14, native BF16 + TF32 + FP8 + SDPA). "
+    "Follow these mandatory Blackwell 96 GB scaling & memory-safety rules: "
+    "(1) Precision & model sizing on 96 GB VRAM: load ALL <=32B models (e.g. Qwen2.5-3B ~6 GB, 7B ~15 GB, 14B ~28 GB, "
+    "32B-Instruct ~64 GB VRAM) NATIVELY in torch.bfloat16 with device_map={'': 0} and low_cpu_mem_usage=True — NO 4-bit "
+    "quantization needed for <=32B (32B in BF16 leaves ~32 GB VRAM free for KV-cache and activations!). Only use 4-bit NF4 "
+    "via bitsandbytes (bnb_4bit_compute_dtype=torch.bfloat16, ~40 GB VRAM) if running 70B-72B models. "
+    "(2) Blackwell throughput & logit hygiene: enable torch.backends.cuda.matmul.allow_tf32=True, "
+    "torch.backends.cudnn.allow_tf32=True, torch.backends.cudnn.benchmark=True, attn_implementation='sdpa', "
+    "torch.inference_mode(), left-padding for causal LMs, slice hidden_states[:, -1:, :] before lm_head (or pass "
+    "logits_to_keep=1) to eliminate multi-GB full-vocab logit allocations on 32B models, run a representative worst-case-length "
+    "batch-size probe targeting 55-80% of 96 GB VRAM, and avoid per-batch .item()/.cpu()/.numpy() host-device sync stalls. "
+    "(3) Cleanup & 236 GB disk hygiene: ALWAYS run del model, tokenizer; gc.collect(); torch.cuda.empty_cache() between models; "
+    "when sweeping multiple large models sequentially (e.g. 14B ~29 GB + 32B ~65 GB on disk), delete completed >=14B HF cache "
+    "snapshots before downloading the next huge model so /content never fills 236 GB disk. Keep preflight checks CPU-only "
+    "(use_gpu: false) wherever feasible so preflight runs locally on VPS at 0 Colab compute units."
+)
+
+
 def execution_contract_for(hardware):
-    """Return an execution contract specialized for local GPU, Colab TPU v6e-1, L4, T4, or A100-80GB."""
+    """Return an execution contract specialized for local GPU, Colab TPU v6e-1, L4, T4, A100-80GB, or G4 Blackwell 96GB."""
     contract = dict(_EXECUTION_CONTRACT)
     acc_type = (hardware or {}).get("accelerator_type")
     acc_id = (hardware or {}).get("accelerator_id")
@@ -180,6 +200,8 @@ def execution_contract_for(hardware):
         contract["gpu_t4"] = _GPU_T4_CONTRACT_SECTION
     elif acc_id == "gpu_a100":
         contract["gpu_a100"] = _GPU_A100_CONTRACT_SECTION
+    elif acc_id == "gpu_g4":
+        contract["gpu_g4"] = _GPU_G4_CONTRACT_SECTION
     return contract
 
 

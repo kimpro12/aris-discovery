@@ -66,7 +66,7 @@ def load(path):
     if config["execution"]["backend"] not in {"local", "colab", "hybrid"}:
         raise ValueError("execution.backend must be local, colab, or hybrid")
     colab_cfg = config["colab"]
-    valid_accelerators = {"tpu_v6e1", "tpu_v5e1", "gpu_l4", "gpu_t4", "gpu_a100", "gpu_h100"}
+    valid_accelerators = {"tpu_v6e1", "tpu_v5e1", "gpu_l4", "gpu_t4", "gpu_a100", "gpu_h100", "gpu_g4"}
     if colab_cfg["auth"] not in {"adc", "oauth2"}:
         raise ValueError("colab.auth must be adc or oauth2")
     if not colab_cfg["accelerators"] or any(a not in valid_accelerators for a in colab_cfg["accelerators"]):

@@ -106,6 +106,17 @@ COLAB_ACCELERATORS = {
         "free_vram_mb": 80000,
         "hardware_precisions": ["fp32", "fp64", "fp16", "bf16", "tf32", "fp8_hardware"],
     },
+    "gpu_g4": {
+        "cli_flag": "--gpu",
+        "cli_value": "G4",
+        "variant": "GPU",
+        "kind": "gpu",
+        "display_name": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+        "compute_capability": "12.0",
+        "total_vram_mb": 97887,
+        "free_vram_mb": 96500,
+        "hardware_precisions": ["fp32", "fp64", "fp16", "bf16", "tf32", "fp8_hardware"],
+    },
 }
 
 _CUDA_ONLY_RE = re.compile(
@@ -249,10 +260,11 @@ def acceptable_accelerators_for(target: str, colab_cfg: dict | None = None) -> l
         return [target]
     # For CUDA GPU jobs, allow upgrading to larger enabled GPUs if target tier is congested.
     tier_map = {
-        "gpu_t4": ("gpu_t4", "gpu_l4", "gpu_a100", "gpu_h100"),
-        "gpu_l4": ("gpu_l4", "gpu_a100", "gpu_h100"),
-        "gpu_a100": ("gpu_a100", "gpu_h100"),
-        "gpu_h100": ("gpu_h100",),
+        "gpu_t4": ("gpu_t4", "gpu_l4", "gpu_a100", "gpu_h100", "gpu_g4"),
+        "gpu_l4": ("gpu_l4", "gpu_a100", "gpu_h100", "gpu_g4"),
+        "gpu_a100": ("gpu_a100", "gpu_h100", "gpu_g4"),
+        "gpu_h100": ("gpu_h100", "gpu_g4"),
+        "gpu_g4": ("gpu_g4",),
     }
     candidates = [a for a in tier_map.get(target, (target,)) if a in enabled]
     return candidates or [target]
@@ -318,15 +330,36 @@ def detect_colab_hardware(accelerator: str) -> dict:
                 "accelerate": "colab-bootstrap",
             },
         }
+    ram_by_gpu = {
+        "gpu_t4": 13000,
+        "gpu_l4": 53000,
+        "gpu_a100": 85000,
+        "gpu_h100": 167000,
+        "gpu_g4": 180224,
+    }
+    disk_by_gpu = {
+        "gpu_t4": 235,
+        "gpu_l4": 235,
+        "gpu_a100": 113,
+        "gpu_h100": 236,
+        "gpu_g4": 236,
+    }
+    cores_by_gpu = {
+        "gpu_t4": 2,
+        "gpu_l4": 12,
+        "gpu_a100": 12,
+        "gpu_h100": 24,
+        "gpu_g4": 24,
+    }
     return {
         "platform": "linux-colab",
         "execution_backend": "colab",
         "accelerator_type": "gpu",
         "accelerator_id": accelerator,
         "colab_variant": spec["cli_value"],
-        "cpu_cores": 2 if accelerator == "gpu_t4" else 12,
-        "total_ram_mb": 13000 if accelerator == "gpu_t4" else 53000,
-        "disk_free_gb": 235 if accelerator == "gpu_t4" else 110,
+        "cpu_cores": cores_by_gpu.get(accelerator, 12),
+        "total_ram_mb": ram_by_gpu.get(accelerator, 53000),
+        "disk_free_gb": disk_by_gpu.get(accelerator, 110),
         "tpus": [],
         "gpus": [
             {
@@ -1168,10 +1201,14 @@ class ColabRunner:
                     ["transformers", "datasets", "accelerate", "huggingface-hub", "sentence-transformers", "scipy", "scikit-learn"],
                 )
             )
-        if accelerator in {"gpu_t4", "gpu_a100", "gpu_h100"}:
+        if accelerator in {"gpu_t4", "gpu_a100", "gpu_h100", "gpu_g4"}:
+            pkg_key = {
+                "gpu_t4": "t4_packages",
+                "gpu_g4": "g4_packages",
+            }.get(accelerator, "a100_packages")
             return list(
                 self.colab_cfg.get(
-                    "t4_packages" if accelerator == "gpu_t4" else "a100_packages",
+                    pkg_key,
                     ["bitsandbytes", "transformers", "datasets", "accelerate", "huggingface-hub", "sentence-transformers", "scipy", "scikit-learn"],
                 )
             )
