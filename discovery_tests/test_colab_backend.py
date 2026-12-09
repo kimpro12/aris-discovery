@@ -617,6 +617,78 @@ class ColabBackendTests(unittest.TestCase):
         self.assertEqual(len(live_sessions), 0)  # All 3 dedicated T4 sessions cleanly stopped!
         self.assertEqual(len(stopped_sessions), 3)
 
+    def test_allocation_wait_not_billed_as_gpu_hours(self):
+        src = self.root / "wait_src"
+        src.mkdir()
+        (src / "ok.py").write_text("print('ok')\n", encoding="utf-8")
+
+        now = [0.0]
+        new_calls = [0]
+
+        def fake_clock():
+            return now[0]
+
+        def fake_sleep(sec):
+            now[0] += float(sec)
+
+        def fake_cli(cmd, **kw):
+            sub = cmd[4]
+            if sub == "usage":
+                return subprocess.CompletedProcess(cmd, 0, "Current balance: 900.00 compute units\n", "")
+            if sub == "sessions":
+                if new_calls[0] >= 2:
+                    return subprocess.CompletedProcess(cmd, 0, "[s1] m-l4 | Hardware: L4 | Shape: Standard | Variant: GPU\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "[colab] No active sessions found on server.\n", "")
+            if sub == "new":
+                new_calls[0] += 1
+                if new_calls[0] == 1:
+                    return subprocess.CompletedProcess(cmd, 1, "", "HTTP 503 Service Unavailable")
+                return subprocess.CompletedProcess(cmd, 0, "[colab] READY.\n", "")
+            if sub == "upload":
+                return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+            if sub == "exec":
+                now[0] += 90.0  # 90 seconds of actual GPU execution
+                return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+            if sub == "download":
+                remote_path, local_path = cmd[-2], Path(cmd[-1])
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                if remote_path.endswith("meta.json"):
+                    local_path.write_text(json.dumps({"returncode": 0, "elapsed_seconds": 90.0, "has_result": True}), encoding="utf-8")
+                elif remote_path.endswith("result.json"):
+                    local_path.write_text(json.dumps({"ok": 1}), encoding="utf-8")
+                else:
+                    local_path.write_text("log\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
+            if sub == "stop":
+                return subprocess.CompletedProcess(cmd, 0, "[colab] Stopped.\n", "")
+            raise AssertionError(cmd)
+
+        runner = ColabRunner(
+            self.root / "wait_billing",
+            {"backend": "colab", "gpu_ids": [0], "max_round_gpu_hours": 1.0},
+            colab_cfg={
+                "accelerators": ["gpu_l4"],
+                "default_accelerator": "gpu_l4",
+                "attach_existing_session": False,
+                "auto_stop_after_job": False,
+                "kernel_warmup_seconds": 0,
+                "retry_initial_delay_seconds": 7200,  # 2 hours waiting in allocation!
+            },
+            cli_runner=fake_cli,
+            sleep_fn=fake_sleep,
+            clock_fn=fake_clock,
+            rand_fn=lambda a, b: a,
+        )
+        res = runner.run(
+            {"id": "wait-job-1", "hypothesis_id": "H01", "phase": "research", "round": 12,
+             "timeout_seconds": 300, "gpu_ids": [0], "script": "ok.py"},
+            src,
+        )
+        self.assertEqual(res["status"], "succeeded")
+        self.assertAlmostEqual(res["allocation_wait_seconds"], 7200.0, places=1)
+        self.assertAlmostEqual(res["elapsed_seconds"], 90.0, places=1)
+        self.assertAlmostEqual(res["billed_gpu_hours"], 90.0 / 3600.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

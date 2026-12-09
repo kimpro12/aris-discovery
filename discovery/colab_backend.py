@@ -1284,7 +1284,8 @@ class ColabRunner:
         session_created = False
         active_session = session_name
         allocated_accelerator = accelerator
-        started = time.monotonic()
+        wall_started = self._clock()
+        exec_started: float | None = None
 
         status = "failed"
         message = ""
@@ -1306,6 +1307,7 @@ class ColabRunner:
                 job_id=job_id,
             )
             session_created = owned_session
+            exec_started = self._clock()
             if owned_session and self.kernel_warmup_seconds > 0:
                 self._sleep(self.kernel_warmup_seconds)
             with self._lock:
@@ -1455,7 +1457,13 @@ class ColabRunner:
                 if semaphore_acquired:
                     self._gpu_semaphore.release()
 
-        elapsed = round(time.monotonic() - started, 3)
+        finished_clock = self._clock()
+        if exec_started is not None:
+            elapsed = round(max(0.0, finished_clock - exec_started), 3)
+            alloc_wait = round(max(0.0, exec_started - wall_started), 3)
+        else:
+            elapsed = 0.0
+            alloc_wait = round(max(0.0, finished_clock - wall_started), 3)
         billed_hours = elapsed / 3600.0
         usage_after = self.query_usage()
         balance_after = usage_after.get("balance")
@@ -1470,6 +1478,7 @@ class ColabRunner:
             "accelerator": allocated_accelerator,
             "job_dir": str(job_dir),
             "elapsed_seconds": elapsed,
+            "allocation_wait_seconds": alloc_wait,
             "billed_gpu_hours": round(billed_hours, 6),
             "compute_units_used": units_used,
             "compute_units_balance": balance_after,
